@@ -6,7 +6,7 @@ try:
 except ImportError:
  import worker,screen_capture
 
-def run(image_output,output,overlay,status,model,backend='MEDIAPIPE',delay=0,person_index=0,max_poses=4,confidence=.5,capture_fn=None,detect_fn=None,native_root_path=None,hand_mode='OFF',progress=None):
+def run(image_output,output,overlay,status,model,backend='MEDIAPIPE',delay=0,person_index=0,max_poses=4,confidence=.5,capture_fn=None,detect_fn=None,native_root_path=None,hand_mode='OFF',progress=None,quality='STANDARD'):
  paths=[Path(p).resolve() for p in (image_output,output,overlay,status)]
  if len(set(paths))!=4 or Path(model).resolve() in paths:raise ValueError('截图、姿势、预览、状态及模型路径不能重合')
  if not Path(model).is_file():raise ValueError('请先准备本地识别模型')
@@ -17,10 +17,10 @@ def run(image_output,output,overlay,status,model,backend='MEDIAPIPE',delay=0,per
  image=(capture_fn or screen_capture.capture)(delay)
  if image is None:worker.write_json(status,{'cancelled':True});return None
  worker.save_png(image,image_output)
- if detect_fn is None and hand_mode!='OFF':
+ if detect_fn is None and (hand_mode!='OFF' or quality in ('ULTRA','DEEP')):
   try:from .worker_screenshot import detect
   except ImportError:from worker_screenshot import detect
-  document=detect(image_output,model,output,overlay,backend=backend,hand_mode=hand_mode,person_index=person_index,max_poses=max_poses,confidence=confidence,native_root_path=native_root_path,progress=progress)
+  document=detect(image_output,model,output,overlay,backend=backend,hand_mode=hand_mode,person_index=person_index,max_poses=max_poses,confidence=confidence,native_root_path=native_root_path,progress=progress,quality=quality)
   worker.write_json(status,{'cancelled':False,'image':str(Path(image_output).resolve())});return document
  if detect_fn is None:
   if backend=='SAM3D':
@@ -46,6 +46,7 @@ def main(argv=None,capture_fn=None):
  p.add_argument('--backend',default='MEDIAPIPE',choices=['MEDIAPIPE','RTMW','RTMW3D','SAM3D']);p.add_argument('--delay',type=int,default=0);p.add_argument('--native-root-path')
  p.add_argument('--person-index',type=int,default=0);p.add_argument('--max-poses',type=int,default=4);p.add_argument('--confidence',type=float,default=.5)
  p.add_argument('--hand-mode',choices=['OFF','AUTO','HAMER','HAMER_TEXTURE'],default='OFF');p.add_argument('--progress')
+ p.add_argument('--quality',choices=('STANDARD','ULTRA','DEEP'),default='STANDARD')
  try:run(**vars(p.parse_args(argv)),capture_fn=capture_fn);return 0
  except Exception as exc:print('截图识别失败：'+str(exc),file=sys.stderr);return 1
 

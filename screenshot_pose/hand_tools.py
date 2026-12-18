@@ -12,8 +12,12 @@ def screenshot_status(s,data,path):
  adopted=sum(bool(v.get('adopted')) for v in report.get('hands',{}).values())
  for side,info in report.get('hands',{}).items():
   if info.get('adopted'):setattr(s,'orient_hand_'+side.lower(),True)
+ audit=data.get('precision_report',{})
+ if audit:
+  s.hand3d_comparison=audit.get('comparison_html','')
+  s.status+='；极致复核 · 身体 '+str(len(audit['body']['completed']))+' 次'
  if report['status']=='off':return
- s.status+='；'+str(report.get('backend','GPU'))+' 手部采用 '+str(adopted)+'/2'
+ s.status+='；'+('多模型' if report.get('backend')=='MULTI' else str(report.get('backend','GPU')))+' 手部采用 '+str(adopted)+'/2'
  if report['status']=='unavailable':s.status+='（模型未就绪，保留已有观测）'
  elif adopted<2:s.status+='；未采用的手保留已有观测，请复核'
  file=Path(path).with_suffix('.report.json')
@@ -88,6 +92,9 @@ class SP_OT_hands_report(Operator):
   for side,info in report['hands'].items():
    box=self.layout.box();box.label(text='左手' if side=='L' else '右手')
    wrap(box,context,'参考：'+Path(info['reference']).name)
+   for model,score in (info.get('candidates',{}) if report.get('backend')=='MULTI' else {}).items():
+    if 'rejected' in score:wrap(box,context,model+' · '+score['rejected'])
+    else:wrap(box,context,model+' · 掌向分歧 %.1f° · 指节分歧 %.1f°'%(score['palm_disagreement_deg'],score['finger_disagreement_deg']))
    if info['adopted']:
     if info.get('native_rotations'):wrap(box,context,'已保留 MANO 原生指骨旋转，可还原指骨扭转。')
     sampling=info.get('input_sampling')
@@ -166,6 +173,9 @@ class SP_OT_hand3d_adopt(Operator):
    data=a.pose_data.read_pose(Path(report['candidates'][self.backend]))
    side=s.hand_adopt_side if self.side=='CURRENT' else self.side;component=s.hand_adopt_component if self.component=='CURRENT' else self.component
    merged,rows=hand_selection.select(current_data,data,('L','R') if side=='BOTH' else (side,),component,self.backend)
+   for hand_side in rows:
+    if merged.get('precision_report',{}).get('hands',{}).get(hand_side):
+     merged['precision_report']['hands'][hand_side]=dict(backend=self.backend+' · 手选'+{'ALL':'整手','FINGERS':'手指','PALM':'掌向'}[component],needs_review=True)
    merged['hand_refinement']=dict(backend='COMPONENT_SELECTION',hands=rows,body_preserved=True)
    merged['hand_component_lineage']=dict(primary_json=str(source),primary_sha256=report['primary_sha256'])
    folder=a.runtime_dir()/'hands'/('selection_'+uuid.uuid4().hex);folder.mkdir(parents=True)

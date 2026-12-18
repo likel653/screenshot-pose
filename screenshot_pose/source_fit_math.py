@@ -45,11 +45,17 @@ def perspective_camera_only(points,source,observed,weights,intrinsics,steps=40):
  if behind.max()>0 or error>before:pred,cfg,error=before_pred,base_camera,before
  return dict(points=p.copy(),camera=cfg,predicted=pred,before=before,after=error,camera_only=error,baseline_predicted=before_pred,baseline_camera=base_camera,
   pose_accepted=False,link_deviation_deg=[0.]*8,source_camera_anchor=anchor.tolist(),camera_bound_deg=3.,per_link_parameter_bound_deg=0.,metric='fixed_intrinsics_source_pose_camera_only')
-def solve(points,source,observed,weights,steps=40,camera_only=False):
+def solve(points,source,observed,weights,steps=40,camera_only=False,profile='LEGACY'):
  p=np.asarray(points,float);obs=np.asarray(observed,float);w=np.asarray(weights,float)
  if obs.shape!=(12,2) or w.shape!=(12,) or not np.isfinite(obs).all() or not np.isfinite(w).all() or (w<0).any() or (w>.1).sum()<6:raise ValueError('源姿势拟合需要至少六个可靠的图片关节')
  anchor=anchor_rotation(p,source);span=max(float(np.linalg.norm(np.ptp(p,axis=0))),.01)
- cam_limit=np.radians(3)/np.sqrt(3);limb_limit=np.radians(4)/np.sqrt(3)
+ config=None
+ if profile!='LEGACY' and not camera_only:
+  try:from . import target_profile
+  except ImportError:import target_profile
+  config=target_profile.settings(profile,p,np.asarray(source,float),obs,w)
+ bound=config['bound'] if config else 4.
+ cam_limit=np.radians(3)/np.sqrt(3);limb_limit=np.radians(bound)/np.sqrt(3)
  size=3 if camera_only else 27;limit=np.r_[np.repeat(cam_limit,3),np.repeat(limb_limit,size-3)]
  def geometry(x):
   q=p.copy()
@@ -62,6 +68,8 @@ def solve(points,source,observed,weights,steps=40,camera_only=False):
   q=geometry(x);R=fit_math.rotation(x[:3])@anchor;pred,cfg,e=camera(q,obs,w,R);return q,pred,cfg,e
  def residual(x):
   q,pred,_,_=evaluate(x);r=(pred-obs)*np.sqrt(w[:,None]);r*=np.sqrt(2/(np.sqrt(1+(r/.06)**2)+1))
+  if config:
+   return np.r_[r.ravel(),x[:3]*.18,x[3:]*config['hold'],((q-p)/span*.12).ravel(),target_profile.residual(pred,config)]
   return np.r_[r.ravel(),x[:3]*.18,x[3:]*.18,((q-p)/span*.12).ravel()]
  zero=np.zeros(size);_,base_pred,base_camera,before=evaluate(zero)
  cam=fit_math.least_squares(lambda z:residual(np.r_[z,np.zeros(size-3)]),np.zeros(3),-limit[:3],limit[:3],steps=min(steps,30))
@@ -69,10 +77,12 @@ def solve(points,source,observed,weights,steps=40,camera_only=False):
  params=fit_math.least_squares(residual,seed,-limit,limit,steps=min(steps,40)) if not camera_only else seed
  q,pred,cfg,error=evaluate(params);angles=deviation(q,p)
  accepted=bool(error<only_error-max(.0015,only_error*.05) and max(angles)<8.1)
+ if accepted and config:
+  accepted=bool(whole_body_math.anatomy(q,p)['valid'] and target_profile.validate_projection(pred,only_pred,obs,w,config))
  if not accepted:q=p.copy();pred=only_pred;cfg=only_camera;error=only_error
  return dict(points=q,camera=cfg,predicted=pred,before=before,after=error,camera_only=only_error,
   baseline_predicted=base_pred,baseline_camera=base_camera,pose_accepted=accepted,link_deviation_deg=deviation(q,p),
-  source_camera_anchor=anchor.tolist(),camera_bound_deg=3.,per_link_parameter_bound_deg=4.,metric='source_prediction_prior_not_ground_truth')
+  source_camera_anchor=anchor.tolist(),camera_bound_deg=3.,per_link_parameter_bound_deg=bound,profile=config['kind'] if config else 'LEGACY',limb_ratios=config['ratio'].tolist() if config else [],metric='source_prediction_prior_not_ground_truth')
 
 
 def bent_leg_report(points, camera, original, original_camera, reference, observed, weights, width):

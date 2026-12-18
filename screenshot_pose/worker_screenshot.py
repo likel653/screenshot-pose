@@ -1,10 +1,11 @@
 """One screenshot job: body, optional CUDA hands, then one final commit marker."""
-import argparse,copy,json,time
+import argparse,copy,json,time,hashlib
 from pathlib import Path
 try:from . import worker,pose_data,hand3d
 except ImportError:import worker,pose_data,hand3d
 MODES=('AUTO','OFF','HAMER','HAMER_TEXTURE')
-def detect(image,model,output,overlay,backend='SAM3D',hand_mode='AUTO',person_index=0,max_poses=4,confidence=.5,native_root_path=None,progress=None,body_detect=None,session_factory=None):
+def detect(image,model,output,overlay,backend='SAM3D',hand_mode='AUTO',person_index=0,max_poses=4,confidence=.5,native_root_path=None,progress=None,body_detect=None,session_factory=None,quality='STANDARD'):
+ if quality not in ('STANDARD','ULTRA','DEEP'):raise ValueError('无效截图精度')
  if hand_mode not in MODES:raise ValueError('截图手部模式无效')
  if backend not in ('MEDIAPIPE','RTMW','RTMW3D','SAM3D'):raise ValueError('截图身体模型无效')
  output=Path(output).resolve();body_path=output.with_name(output.stem+'.body.json');report_path=output.with_suffix('.report.json');snapshot=output.with_name(output.stem+'.reference.png')
@@ -16,6 +17,7 @@ def detect(image,model,output,overlay,backend='SAM3D',hand_mode='AUTO',person_in
   if progress:worker.write_progress(progress,dict(message=message))
  stage('识别身体姿势')
  screenshot_checks = body_detect is None and backend == 'SAM3D'
+ rtmw_review=body_detect is None and backend=='RTMW3D' and quality in ('ULTRA','DEEP')
  if body_detect is None:
   if backend=='SAM3D':
    try:from . import worker_sam,screenshot_recovery
@@ -29,7 +31,10 @@ def detect(image,model,output,overlay,backend='SAM3D',hand_mode='AUTO',person_in
    except ImportError:from worker_high import detect as body_detect
   else:body_detect=worker.detect
  args=dict(person_index=person_index,max_poses=max_poses,confidence=confidence)
+ if rtmw_review:args['precision_stage']=stage
  if screenshot_checks:args['screenshot_checks']=True
+ if screenshot_checks and quality in ('ULTRA','DEEP'):args['precision_stage']=stage
+ if screenshot_checks and quality=='DEEP':args['deep_review']=True
  if backend=='SAM3D' and native_root_path:args['native_root_path']=native_root_path
  # All stages read one owned snapshot. A changing source file cannot mix a
  # body from one screenshot with hands from a later overwrite.
@@ -59,7 +64,13 @@ def detect(image,model,output,overlay,backend='SAM3D',hand_mode='AUTO',person_in
   base['foot_refinement']=foot_report
  result=copy.deepcopy(base)
  mode='HAMER' if hand_mode=='AUTO' else hand_mode;reports={};session=None;started=time.perf_counter();status='off'
- if hand_mode!='OFF':
+ if quality in ('ULTRA','DEEP') and hand_mode=='AUTO':
+  try:from . import precision
+  except ImportError:import precision
+  mode='MULTI'
+  result,reports,models=precision.review_hands(base,Path(model).resolve().parent,stage,session_factory,deep=quality=='DEEP')
+  status='adopted' if any(v.get('adopted') for v in reports.values()) else 'no_adoptable_result'
+ elif hand_mode!='OFF':
   state=hand3d.readiness(Path(model).resolve().parent,mode)
   if not state['ready']:
    reports={s:dict(adopted=False,attempted=False,backend=mode,reason='GPU 手部模型未就绪：'+'、'.join(state['missing'])) for s in ('L','R')};status='unavailable'
@@ -84,13 +95,40 @@ def detect(image,model,output,overlay,backend='SAM3D',hand_mode='AUTO',person_in
  if reports:result['hand3d_refinement']=dict(backend=mode,hands=reports,body_preserved=not wrists)
  report=dict(backend=mode,hands=reports,automatic=True,status=status,body_preserved=not wrists)
  if base.get('screenshot_roll_review'):report['roll_review']=base['screenshot_roll_review']
+ if quality in ('ULTRA','DEEP'):
+  result['precision_report']=report['precision_report']=dict(quality=quality,
+   body=base.get('precision_body',dict(selected=backend,completed=[backend],reason='single_backend')),
+   hands={k:dict(backend=v.get('backend') if v.get('adopted') else None,needs_review=v.get('needs_review',not v.get('adopted'))) for k,v in reports.items()})
+  if quality=='DEEP' and mode=='MULTI':
+   for side,info in reports.items():
+    if info.get('adopted'):
+     crop=info.get('crop_selection') or {}
+     rows=crop.get('candidates',[])
+     if rows:
+      report['precision_report']['hands'][side]['expansion']=rows[crop['chosen']]['expansion']
  if review:report['feet']=base['foot_refinement']
- worker.write_json(report_path,report);worker.write_json(output,pose_data.validate(result));stage('姿势识别完成')
+ if mode=='MULTI':
+  try:precision.save_choices(result,models,report,output)
+  except Exception as exc:
+   report['comparison_warning']=str(exc)[:200]
+   result.setdefault('backend_warnings',[]).append('手部备选保存不完整，可继续使用当前结果')
+ if report.get('candidates'):
+  # Compute the primary digest on the exact encoded file before the final commit.
+  import tempfile
+  with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+   staged=worker.write_json(Path(folder)/'pose.json',pose_data.validate(result))
+   report.update(primary_json=str(output),primary_sha256=hashlib.sha256(staged.read_bytes()).hexdigest())
+   worker.write_json(report_path,report)
+   staged.replace(output)
+ else:
+  worker.write_json(report_path,report);worker.write_json(output,pose_data.validate(result))
+ stage('姿势识别完成')
  return result
 def main():
  p=argparse.ArgumentParser()
  for key in ('image','model','output','overlay'):p.add_argument('--'+key,required=True)
  p.add_argument('--backend',choices=['MEDIAPIPE','RTMW','RTMW3D','SAM3D'],default='SAM3D');p.add_argument('--hand-mode',choices=MODES,default='AUTO')
  p.add_argument('--person-index',type=int,default=0);p.add_argument('--max-poses',type=int,default=4);p.add_argument('--confidence',type=float,default=.5);p.add_argument('--native-root-path');p.add_argument('--progress')
+ p.add_argument('--quality',choices=('STANDARD','ULTRA','DEEP'),default='STANDARD')
  detect(**vars(p.parse_args()));print('SCREENSHOT_PIPELINE_COMPLETE',flush=True)
 if __name__=='__main__':main()

@@ -215,17 +215,22 @@ def auto_map(armature):
 
 
 def _update(armature):
+    from . import pose_timing
+    return pose_timing.call('scene',_update_scene,armature)
+
+
+def _update_scene(armature):
     armature.update_tag(refresh={"OBJECT"})
     bpy.context.view_layer.update()
 
 
-def absolute_targets(armature, targets, *, batch=False, passes=3, offset_controls=()):
-    """Video-only depth batches: evaluate parents before solving their children."""
+def absolute_targets(armature, targets, *, batch=False, passes=3, offset_controls=(), barriers=()):
+    """Depth batches: evaluate parents before solving their children."""
     ordered=sorted(targets,key=lambda n:len(armature.pose.bones[n].parent_recursive))
     groups=[]
     for name in ordered:
         depth=len(armature.pose.bones[name].parent_recursive)
-        if not groups or not batch or groups[-1][0]!=depth:groups.append((depth,[]))
+        if not groups or not batch or groups[-1][0]!=depth or name in barriers:groups.append((depth,[]))
         groups[-1][1].append(name)
     for _ in range(passes):
         for depth,names in groups:
@@ -233,6 +238,67 @@ def absolute_targets(armature, targets, *, batch=False, passes=3, offset_control
                 bone=armature.pose.bones[name]
                 _set_rotation(bone,_to_local_rotation(bone,targets[name],compensate_offset=name in offset_controls))
             _update(armature)
+    return ordered
+
+
+def screenshot_targets(rig, targets, settings, *, offset_controls=(), explicit_batch=False):
+    """Keep video and manual batch requests intact. Limit automatic batching to ARP."""
+    if explicit_batch or getattr(settings, 'video_batch_updates', False):
+        return absolute_targets(rig, targets, batch=True, offset_controls=offset_controls)
+    bones = rig.pose.bones
+    eligible = (getattr(settings, 'batch_screenshot', False) and len(targets)>1
+                and all(n in bones for n in ('c_root_master.x','c_hand_fk.l','c_hand_fk.r'))
+                and all(n.startswith('c_') for n in targets))
+    barriers = set()
+    levels = {}
+    if eligible:
+        # Keep the original stable order. A location constraint between peers
+        # requires a flush between the two controls, even in reverse order.
+        peers = set()
+        for name in sorted(targets,key=lambda n:len(bones[n].parent_recursive)):
+            depth = len(bones[name].parent_recursive)
+            levels.setdefault(depth,[]).append(name)
+            for c in bones[name].constraints:
+                if c.mute or c.influence<=1e-5:
+                    continue
+                if c.type in {'IK','SPLINE_IK','ARMATURE'}:
+                    eligible = False
+                other = getattr(c,'subtarget','')
+                if other in targets:
+                    if c.type!='COPY_LOCATION':
+                        eligible = False
+                    peers.add(frozenset((name,other)))
+        for names in levels.values():
+            group = []
+            for name in names:
+                if any(frozenset((name,n)) in peers for n in group):
+                    barriers.add(name)
+                    group.clear()
+                group.append(name)
+    if not eligible:
+        return absolute_targets(rig, targets, offset_controls=offset_controls)
+
+    channels = {'QUATERNION':'rotation_quaternion','AXIS_ANGLE':'rotation_axis_angle'}
+    original = {}
+    for name in targets:
+        b = bones[name]
+        attr = channels.get(b.rotation_mode,'rotation_euler')
+        original[name] = attr, tuple(getattr(b,attr))
+    ordered = absolute_targets(rig, targets, batch=True, offset_controls=offset_controls, barriers=barriers)
+    # Compare quaternions by chord length to avoid acos precision loss near zero.
+    for name in ordered:
+        actual = bones[name].matrix.to_quaternion()
+        expected = targets[name].normalized()
+        sign = -1 if actual.dot(expected)<0 else 1
+        if not sum((x-sign*y)**2 for x,y in zip(actual,expected)) <= math.radians(.05)**2/4:
+            for n,(attr,value) in original.items():
+                setattr(bones[n],attr,value)
+            _update(rig)
+            from . import pose_timing
+            pose_timing.record_batch(0,True)
+            return absolute_targets(rig, targets, offset_controls=offset_controls)
+    from . import pose_timing
+    pose_timing.record_batch(3*(len(ordered)-len(levels)-len(barriers)),False)
     return ordered
 
 
@@ -338,20 +404,21 @@ def _assign_action(armature, action, slot_handle=None):
                 break
 
 
-def restore_pose(armature, snapshot, *, update=True):
+def restore_pose(armature, snapshot, *, update=True, restore_animation=True):
     """Restore a snapshot without altering the rig's constraints or rest pose."""
     if not armature or armature.type != "ARMATURE":
         raise ValueError("请选择骨架对象。")
     if snapshot.get("armature") != armature.name:
         raise ValueError("备份属于另一骨架，未执行恢复。")
-    action_name = snapshot.get("action")
-    action = bpy.data.actions.get(action_name) if action_name else None
-    if action_name and action is None:
-        raise ValueError("原动作已被删除，无法完整恢复：" + action_name)
-    if armature.animation_data or snapshot.get("had_animation_data"):
-        _assign_action(armature, action, snapshot.get("action_slot_handle"))
-    if action:
-        action.use_fake_user = snapshot.get('action_fake_user', action.use_fake_user)
+    if restore_animation:
+        action_name = snapshot.get("action")
+        action = bpy.data.actions.get(action_name) if action_name else None
+        if action_name and action is None:
+            raise ValueError("原动作已被删除，无法完整恢复：" + action_name)
+        if armature.animation_data or snapshot.get("had_animation_data"):
+            _assign_action(armature, action, snapshot.get("action_slot_handle"))
+        if action:
+            action.use_fake_user = snapshot.get('action_fake_user', action.use_fake_user)
     for key,value in snapshot.get("object_properties",{}).items():armature[key]=value
     for name, state in snapshot.get("bones", {}).items():
         pbone = armature.pose.bones.get(name)

@@ -12,16 +12,17 @@ from . import retarget, contact_solver, foot_pose, orientation, hand_presets, co
 
 def addon():return importlib.import_module(__package__)
 
-def refresh_fit(rig,mapping,fit):
+def refresh_fit(rig,mapping,fit,contact=True):
     """Keep the already-shown camera; diagnose the final constrained pose."""
     import numpy as np
     a=addon();points=a.projection_fit.points(rig,mapping);cfg=fit['camera']
     from . import camera_data
     pred=camera_data.project(points,cfg)
     weights=np.asarray(fit['weights']);observed=np.asarray(fit['observed'])
-    fit['before_contacts_px']=fit['after_px']
+    fit['before_contacts_px' if contact else 'before_reach_px']=fit['after_px']
     fit['after_px']=float(np.sqrt((((pred-observed)**2)*weights[:,None]).sum()/max(weights.sum(),1e-8))*fit['image']['width'])
-    fit['after_projection']=pred.tolist();fit['points']=points.tolist();fit['contact_constrained']=True
+    fit['after_projection']=pred.tolist();fit['points']=points.tolist()
+    if contact:fit['contact_constrained']=True
 
 def target_object(rig, obj):
     if obj is None:return None
@@ -174,6 +175,30 @@ def apply(rig,mapping,s,data,scope='ALL',calibration=None,prepared=None,move_roo
                     for key in ('touched','properties','warnings'):report[key].extend(preset[key])
                 except ValueError:
                     report['warnings'].append(side+'手绑定不支持接触手势预设，已保留识别指骨；掌心接触仍已求解')
+        hands=[j for j in jobs if j['kind']=='HAND']
+        if hands and scope=='ALL' and move_root and getattr(s,'shoulder_reach',False):
+            from . import arm_reach
+            goals={j['side']:j['target'] for j in hands}
+            poles={j['side']:j['pole']+Vector((0,0,report['pelvis_delta_z'])) for j in hands}
+            try:
+                from . import pose_timing
+                reach=pose_timing.call('reach',arm_reach.solve,rig,mapping,s,goals,poles,objects=[j['object'] for j in jobs])
+            except (ValueError,KeyError,RuntimeError,ArithmeticError) as exc:
+                reach=dict(accepted=False,reason='unavailable',detail=str(exc)[:160])
+                report['warnings'].append('肩带补偿已跳过：'+reach['detail'])
+            report['reach']=reach
+            if reach['accepted']:
+                report['touched'].extend(reach['touched'])
+                for job in hands:
+                    side=job['side'];end=job['bones'][-1]
+                    actual=rig.matrix_world@end.matrix@job['palm_offset']
+                    wrist=(rig.matrix_world@end.head-job['target']).length
+                    palm_error=(actual-job['object'].matrix_world.translation).length
+                    report['hands'][side].update(position_error=wrist,palm_error=palm_error,
+                        rotation_error_deg=arm_reach.angle(end.matrix.to_quaternion(),job['rotation']))
+                    report['warnings']=[msg for msg in report['warnings'] if not msg.startswith((side+'手接触目标不可达',side+'手掌心未到达'))]
+                    if max(wrist,palm_error)>.003:
+                        report['warnings'].append(side+f'手补偿后仍有残差 {max(wrist,palm_error):.4f}')
         report['touched']=sorted(set(report['touched']))
         report['properties']=list(set(tuple(p) for p in report['properties']))
         return report

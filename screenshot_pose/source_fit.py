@@ -47,8 +47,18 @@ def optimize(rig,mapping,s,data):
  initial=projection_fit.points(rig,mapping);snapshot=retarget.snapshot_pose(rig)
  joints,_=pose_data.to_joints(data,'WORLD');source=np.array([joints[n] for n in projection_fit.NAMES])
  obs,raw_weights=projection_fit.observations(s,data);weights=whole_body_fit.effective_weights(data,raw_weights)
+ for side,idx in (('L',2),('R',8)):
+  if side in data.get('hidden_arms',()):weights[idx]=0.
  explicit=bool(s.contact_enabled and any(v!='FREE' for v in (s.support_l,s.support_r,s.hand_contact_l,s.hand_contact_r)))
  warnings=[];fit=None
+ profile=getattr(rig,'sp_target_profile','LEGACY')
+ uncertain=[]
+ if profile!='LEGACY' and not data.get('edited_indices'):
+  for side,idx in (('L',2),('R',8)):
+   if side in data.get('screenshot_wrist_disagreements',()) and side not in data.get('screenshot_recovered_wrists',()):
+    weights[idx]*=.25
+    uncertain.append(side)
+  if uncertain:warnings.append('二维与三维手腕位置不一致，已降低对应手腕的投影权重：'+' / '.join(uncertain))
  if s.fit_model=='PERSPECTIVE':
   try:
    cal=data.get('camera_calibration',{});K=camera_data.intrinsics(cal,data['image']['width'],data['image']['height'])/data['image']['width']
@@ -56,7 +66,7 @@ def optimize(rig,mapping,s,data):
    if hashlib.sha256(path.read_bytes()).hexdigest()!=cal.get('processed_file_sha256'):raise ValueError('标定截图已变化')
    fit=math_fit.perspective_camera_only(initial,source,obs,weights,K,s.fit_iterations)
   except (ValueError,OSError) as exc:warnings.append('透视标定未采用，保留源姿势并使用弱透视：'+str(exc))
- if fit is None:fit=math_fit.solve(initial,source,obs,weights,s.fit_iterations,camera_only=bool(s.ground_feet or explicit))
+ if fit is None:fit=math_fit.solve(initial,source,obs,weights,s.fit_iterations,camera_only=bool(s.ground_feet or explicit),profile=profile)
  touched=[]
  ends={mapping[r+'.'+side]:rig.pose.bones[mapping[r+'.'+side]].matrix.to_quaternion().copy() for r in ('hand','foot') for side in ('L','R')}
  reason='camera_only_no_clear_articulation_gain'
@@ -83,7 +93,7 @@ def optimize(rig,mapping,s,data):
     actual=leg_refinement['points'];cfg=leg_refinement['camera'];pred=camera_data.project(actual,cfg)
     error=camera_data.error(pred,obs,weights);touched.extend(leg_refinement['touched'])
     reason='bent_leg_perspective_gain_verified'
-  guard=dict(enabled=True,accepted=bool(touched),reason=reason,camera_bound_deg=3.,max_link_change_deg=max(math_fit.deviation(actual,initial)),
+  guard=dict(uncertain_wrists=uncertain,profile=fit.get('profile','CAMERA_ONLY'),limb_ratios=fit.get('limb_ratios',[]),enabled=True,accepted=bool(touched),reason=reason,camera_bound_deg=3.,max_link_change_deg=max(math_fit.deviation(actual,initial)),
    camera_anchor=fit['source_camera_anchor'],reference_points=initial.tolist(),torso_preserved=True,explicit_support_priority=bool(s.ground_feet or explicit))
   width=data['image']['width']
   return dict(target=rig.name,accepted=bool(touched),before_px=fit['before']*width,after_px=error*width,camera_only_px=fit['camera_only']*width,

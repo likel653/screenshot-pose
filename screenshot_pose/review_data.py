@@ -23,6 +23,13 @@ def issues(data,result=None,threshold=.45,foot_threshold=.45):
         if low:add('low_'+part,part,'部分二维关节点证据不足，先核对原图中的关节位置。','IMAGE')
     # Agreement is evidence availability, not a calibrated correctness score.
     if not data.get('edited_indices'):
+        fit=data.get('precision_body',{}).get('image_fit',{})
+        groups=('ARM_L','LEG_L','ARM_R','LEG_R')
+        for part in sorted({groups[i//3] for i in fit.get('uncertain',[]) if isinstance(i,int) and 0<=i<12}):
+            add('overlap_'+part,part,'肢体重叠处的前后顺序不明确，请从侧面复核。','CANDIDATES')
+        for part in data.get('precision_body',{}).get('review_parts',[]):
+            if part in GROUPS:
+                add('depth_'+part,part,'肢体深度存在分歧或弯曲角度较大，请从侧面复核。','CANDIDATES')
         candidates=[c.get('world_landmarks',[]) for c in data.get('body_candidates',[]) if not c.get('manual_only')]
         for part,ids in GROUPS.items():
             normals=[]
@@ -44,6 +51,9 @@ def issues(data,result=None,threshold=.45,foot_threshold=.45):
         if angles and max(angles)>45:add('head_disagree','HEAD','头向候选分歧较大，请检查转头与歪头方向。')
     for side in ('L','R'):
         part='HAND_'+side;hd=orient.get('hands',{}).get(side,{})
+        audit=data.get('precision_report',{}).get('hands',{}).get(side,{})
+        if audit.get('needs_review') and audit.get('backend'):
+            add('precision_'+side,part,'请核对掌向与手指，可在手部结果中比较候选。','HAND')
         if not hd or hd.get('confidence',0)<threshold:add('hand_missing_'+side,part,'缺少达到质量下限的掌向，建议放大原图检查。','HAND')
         if not isinstance(hd.get('world'),list) or len(hd['world'])!=21:add('fingers_missing_'+side,part,'没有完整的三维手指 21 点，可局部精修或手工校正。','HAND')
         for section in ('hand_refinement','hand3d_refinement'):

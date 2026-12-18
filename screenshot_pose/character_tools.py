@@ -26,6 +26,7 @@ def validate(s,doc):
  if not isinstance(doc,dict):raise ValueError('角色配置必须是 JSON 对象')
  if doc.get('schema')!='screenshot_pose/character_profile_v1':raise ValueError('角色配置格式不兼容')
  if fingerprint(s.target)!=doc.get('rig_signature'):raise ValueError('骨架名称、层级或静置姿态已改变，请重新校准并保存')
+ if doc.get('target_profile','LEGACY') not in ('LEGACY','ANIME','REALISTIC'):raise ValueError('角色类型无效')
  rows=doc.get('mapping');params=doc.get('settings')
  if not isinstance(rows,list) or not isinstance(params,dict):raise ValueError('角色配置缺少映射或参数')
  roles=set();names=[]
@@ -50,7 +51,7 @@ def capture(s):
  rig=s.target
  if not rig:raise ValueError('请先选择角色骨架')
  if rig.library and not rig.override_library:raise ValueError('链接骨架只读，请先创建 Library Override')
- doc=dict(schema='screenshot_pose/character_profile_v1',target=rig.name,rig_signature=fingerprint(rig),
+ doc=dict(schema='screenshot_pose/character_profile_v1',target=rig.name,target_profile=getattr(rig,'sp_target_profile','LEGACY'),rig_signature=fingerprint(rig),
           mapping=[dict(role=r.role,bone=r.bone,enabled=r.enabled) for r in s.mapping],
           settings={n:getattr(s,n) for n in FIELDS},shoe_mesh=s.shoe_mesh.name if s.shoe_mesh else '')
  validate(s,doc)
@@ -65,6 +66,8 @@ def load(s,doc=None):
  doc=doc or read(s.target)
  if not doc:raise ValueError('此角色还没有保存的配置')
  validate(s,doc) # Validate the entire document before changing any settings.
+ if 'target_profile' in doc and (not s.target.library or s.target.override_library):
+  s.target.sp_target_profile=doc['target_profile']
  s.mapping.clear()
  for row in doc['mapping']:
   r=s.mapping.add();r.role=row['role'];r.bone=row['bone'];r.enabled=row['enabled']
@@ -76,10 +79,14 @@ def changed(s):
  reset(s)
  if s.target:
   try:
-   if read(s.target):load(s)
+   if read(s.target):
+    # Switching back must not discard a newer selection stored on this object.
+    doc=read(s.target)
+    if s.target.is_property_set('sp_target_profile'):doc.pop('target_profile',None)
+    load(s,doc)
   except (ValueError,KeyError,TypeError) as exc:s.profile_status='配置需更新：'+str(exc)
 def token(s):
- payload=dict(target=s.target.name if s.target else '',signature=fingerprint(s.target) if s.target else '',
+ payload=dict(target_profile=getattr(s.target,'sp_target_profile','LEGACY'),target=s.target.name if s.target else '',signature=fingerprint(s.target) if s.target else '',
               mapping=[(r.role,r.bone,r.enabled) for r in s.mapping],settings={n:getattr(s,n) for n in FIELDS},
               path=s.json_path,threshold=s.orientation_threshold,last=s.last_result,
               switches=[getattr(s,n) for n in ('orient_head','orient_hand_l','orient_hand_r','finger_joints','foot_pose','ground_feet')])

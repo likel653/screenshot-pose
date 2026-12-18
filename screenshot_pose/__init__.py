@@ -1,6 +1,6 @@
 bl_info = {
     'name': 'Screenshot Pose · 截图转姿势', 'author': 'Screenshot Pose contributors',
-    'version': (0, 39, 0), 'blender': (4, 2, 0),
+    'version': (0, 60, 0), 'blender': (4, 2, 0),
     'location': '3D View > Sidebar > Screenshot Pose',
     'description': 'Local image pose estimation, editable landmarks and character retargeting',
     'category': 'Animation',
@@ -17,14 +17,16 @@ import time
 import uuid
 import numpy as np
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import AddonPreferences, Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from . import pose_data, preview, retarget, source_rig, contact_solver, hand_presets, projection_fit, orientation, foot_pose, full_rig, finger_pose
-from . import screenshot_quality, screenshot_diagnostics, review_tools
+from . import preview_cache, studio_bridge, pose_timing, screenshot_quality, screenshot_diagnostics, review_tools
 from . import camera_tools, rgb_contact
 
 from . import pose_tools, multiview_tools, hand_tools, hand_preview, character_tools, direct_tools, frame_tools, contact_targets, foot_tools, animation_preview, pose_library, video_tools, video_review
+from . import flowhmr_video
+from . import gesture_contact, gesture_pose, gesture_library
 import importlib as _tools_importlib
 _tools_importlib.reload(pose_tools)
 _tools_importlib.reload(camera_tools)
@@ -37,6 +39,9 @@ _tools_importlib.reload(direct_tools)
 _tools_importlib.reload(frame_tools)
 _tools_importlib.reload(contact_targets)
 _tools_importlib.reload(foot_tools)
+_tools_importlib.reload(gesture_contact)
+_tools_importlib.reload(gesture_pose)
+_tools_importlib.reload(gesture_library)
 
 PACKAGE = __package__
 HERE = Path(__file__).resolve().parent
@@ -156,6 +161,9 @@ def stop_job():
 
 @bpy.app.handlers.persistent
 def on_load_pre(_dummy):
+    preview_cache.clear()
+    studio_bridge.reset()
+    gesture_library.before_save()
     video_review.clean()
     animation_preview.cleanup()
     foot_tools.clean()
@@ -284,7 +292,7 @@ def _apply_current_once(context, settings, joints_override=None, include_details
         data=data_override if data_override is not None else pose_data.read_pose(bpy.path.abspath(settings.json_path)) if settings.json_path else {}
         cropped=frame_tools.preserve_lower(settings,data)
         roles=set(frame_tools.upper_mapping(mapping)) if cropped else None
-        result = retarget.apply_pose(target, mapping, joints, strength=settings.strength,
+        result = pose_timing.call('body',retarget.apply_pose,target, mapping, joints, strength=settings.strength,
                                      keyframe=settings.keyframe, frame=context.scene.frame_current,
                                      rigify_fk=settings.switch_fk, roles=roles)
         if cropped:result['warnings'].append('图片裁掉了小腿与双脚，保留当前骨盆及腿脚，应用可见上身')
@@ -295,67 +303,109 @@ def _apply_current_once(context, settings, joints_override=None, include_details
             edited=any((o.location-Vector(canonical[o['sp_joint']])).length>1e-5 for o in preview.marker_objects(settings))
             if edited:result['warnings'].append('关节点已有手动调整，使用关节点驱动，跳过完整源骨架旋转')
             else:
-                complete=full_rig.apply(target,mapping,settings,data,roles_to_apply=roles)
+                if (include_details and data_override is None and not cropped and settings.strength==1
+                        and settings.switch_fk and settings.preserve_source_pose and not settings.contact_enabled
+                        and not getattr(settings,'fit_video_observations',False)
+                        and not getattr(settings,'video_batch_updates',False)):
+                    from . import hidden_arm
+                    modes={side:getattr(settings,'hidden_arm_'+side.lower(),'OFF') for side in 'LR'}
+                    try:
+                        data,review=pose_timing.call('hidden',hidden_arm.refine,data,modes)
+                        result['hidden_arm']=review
+                        for side in review['review']:
+                            label='左' if side=='L' else '右'
+                            result['warnings'].append(label+('臂按背后遮挡推测，请核对' if side in review['applied'] else '腕定位冲突，请核对遮挡位置'))
+                    except (KeyError,IndexError,TypeError,RuntimeError,ValueError,OSError,ArithmeticError) as exc:
+                        result['warnings'].append('遮挡复核已跳过：'+str(exc)[:120])
+                complete=pose_timing.call('native',full_rig.apply,target,mapping,settings,data,roles_to_apply=roles)
                 result['full_rig']=complete;result['warnings'].extend(complete['warnings'])
                 if settings.keyframe:contact_solver.key_touched(target,complete['touched'],context.scene.frame_current)
         if stage_observer:stage_observer('body',target,result)
         foot_state=None
         if settings.strength>0 and settings.foot_pose and not cropped:
-            foot_state=foot_pose.apply(target,mapping,settings,data,calibration=getattr(settings,'video_sole_calibration',None))
+            foot_state=pose_timing.call('feet',foot_pose.apply,target,mapping,settings,data,calibration=getattr(settings,'video_sole_calibration',None))
         if settings.strength>0 and settings.ground_feet and not settings.contact_enabled:
             if not settings.switch_fk:
                 raise ValueError('双脚接地需要开启自动切换 FK')
-            contact=contact_solver.ground_feet(target,mapping,floor=settings.floor_height,
+            contact=pose_timing.call('feet',contact_solver.ground_feet,target,mapping,floor=settings.floor_height,
                     pelvis_offset=settings.pelvis_offset,clearance_ratio=settings.ankle_clearance,
                     root_name=settings.root_bone,flatten=settings.flatten_feet,sole_anchors=foot_state['sole_anchors'] if foot_state else None,sides=contact_solver.grounded_sides(settings))
             result['contact']=contact
             result['warnings'].extend(contact['warnings'])
             if settings.keyframe:
                 contact_solver.key_touched(target,contact['touched'],context.scene.frame_current)
-        if settings.strength>0 and settings.fit_projection:
+        profile=getattr(target,'sp_target_profile','LEGACY')
+        auto_fit=bool(profile!='LEGACY' and include_details and result.get('full_rig') and not cropped
+                      and getattr(settings,'preserve_source_pose',False) and settings.switch_fk
+                      and settings.coordinate_mode in ('IMAGE','HYBRID') and not settings.mirror and abs(settings.yaw)<1e-6
+                      and not getattr(settings,'video_batch_updates',False) and data_override is None)
+        if settings.strength>0 and (settings.fit_projection or auto_fit):
             if not settings.switch_fk:
                 raise ValueError('贴合原图需要开启自动切换 FK')
             protected=bool(getattr(settings,'preserve_source_pose',False) and result.get('full_rig') and not getattr(settings,'video_batch_updates',False))
             if cropped:
-                fit=projection_fit.optimize(target,mapping,settings,data,upper_only=True)
+                fit=pose_timing.call('fit',projection_fit.optimize,target,mapping,settings,data,upper_only=True)
             elif protected:
                 from . import source_fit
-                fit=source_fit.optimize(target,mapping,settings,data)
-            else:fit=projection_fit.optimize(target,mapping,settings,data)
+                try:fit=pose_timing.call('fit',source_fit.optimize,target,mapping,settings,data)
+                except (ValueError,FloatingPointError,np.linalg.LinAlgError) as exc:
+                    if settings.fit_projection:raise
+                    fit=dict(accepted=False,warnings=['角色适配跳过，保留完整源姿势：'+str(exc)],touched=[])
+            else:fit=pose_timing.call('fit',projection_fit.optimize,target,mapping,settings,data)
             if getattr(settings,'fit_torso',False) and not protected and not cropped:
                 from . import torso_fit
-                try:fit['torso']=torso_fit.refine(target,mapping,settings,fit)
+                try:fit['torso']=pose_timing.call('fit',torso_fit.refine,target,mapping,settings,fit)
                 except (ValueError,FloatingPointError) as exc:fit['torso']=dict(enabled=True,accepted=False,reason=str(exc))
-            result['fit']=fit;result['warnings'].extend(fit['warnings'])
+            if fit.get('camera'):result['fit']=fit
+            result['warnings'].extend(fit['warnings'])
             if settings.keyframe and fit['touched']:
                 contact_solver.key_touched(target,fit['touched'],context.scene.frame_current)
+        if (include_details and data_override is None and result.get('full_rig')
+                and getattr(settings,'limb_mix_enabled',False) and data.get('limb_views')
+                and not cropped and not data.get('edited_indices') and data.get('pose_count',1)==1
+                and getattr(settings,'preserve_source_pose',False) and settings.strength==1
+                and not settings.ground_feet and not settings.contact_enabled
+                and not getattr(settings,'video_batch_updates',False)
+                and not getattr(settings,'fit_video_observations',False)):
+            from . import limb_mix
+            try:
+                mix=pose_timing.call('mix',limb_mix.apply,context,target,mapping,data,result.get('fit'))
+            except (ValueError,KeyError,IndexError,TypeError,RuntimeError,ArithmeticError) as exc:
+                mix=dict(reason='unavailable',accepted=False,detail=str(exc)[:160])
+                result['warnings'].append('四肢择优已跳过：'+mix['detail'])
+            result['limb_mix']=mix
+            if mix['accepted'] and settings.keyframe:
+                contact_solver.key_touched(target,mix['touched'],context.scene.frame_current)
         if foot_state:
-            final_feet=foot_pose.apply(target,mapping,settings,data,result.get('fit'),foot_state['calibration'])
+            final_feet=pose_timing.call('feet',foot_pose.apply,target,mapping,settings,data,result.get('fit'),foot_state['calibration'])
             final_feet['contacts']=foot_pose.contact_report(target,mapping,final_feet['calibration'],settings.floor_height)
             result['feet']=final_feet;result['warnings'].extend(final_feet['warnings'])
             if settings.keyframe:contact_solver.key_touched(target,final_feet['touched'],context.scene.frame_current)
         if stage_observer:stage_observer('feet',target,result)
         if include_details and settings.strength>0 and (settings.orient_head or settings.orient_hand_l or settings.orient_hand_r):
-            detail=orientation.apply(target,mapping,settings,data,result.get('fit'))
+            detail=pose_timing.call('orient',orientation.apply,target,mapping,settings,data,result.get('fit'))
             result['orientation']=detail;result['warnings'].extend(detail['warnings'])
             if settings.keyframe:
                 contact_solver.key_touched(target,detail['touched'],context.scene.frame_current,detail['properties'])
         if stage_observer:stage_observer('orientation',target,result)
         if include_details and settings.strength>0 and ((settings.finger_joints and settings.auto_finger_curl) or any(hand_presets.manual_fingers(data,side) for side in ('L','R'))):
-            fingers=finger_pose.apply(target,mapping,settings,data,orientation.calibration(target,mapping,settings))
+            fingers=pose_timing.call('fingers',finger_pose.apply,target,mapping,settings,data,orientation.calibration(target,mapping,settings))
             result['fingers']=fingers;result['warnings'].extend(fingers['warnings'])
             if settings.keyframe:contact_solver.key_touched(target,fingers['touched'],context.scene.frame_current,fingers['properties'])
         for side in ('L','R'):
             preset=hand_presets.selected(settings,data,side)
             if include_details and settings.strength>0 and preset!='NONE':
-                hand=hand_presets.apply(target,side,preset,settings.strength,settings.hand_spread,getattr(settings,'hand_grip_'+side.lower(),.75),hand_presets.manual_fingers(data,side))
+                hand=pose_timing.call('fingers',hand_presets.apply,target,side,preset,settings.strength,settings.hand_spread,getattr(settings,'hand_grip_'+side.lower(),.75),hand_presets.manual_fingers(data,side))
+                if preset!='GRIP' and data_override is None:
+                    from . import finger_surface
+                    finger_surface.automatic(context,target,mapping,settings,data,result,side)
                 if settings.keyframe:
                     contact_solver.key_touched(target,hand['touched'],context.scene.frame_current,hand['properties'])
         whole_active=bool(include_details and not cropped and getattr(settings,'whole_body',False) and settings.fit_projection and settings.strength>0 and result.get('fit') and (not result['fit'].get('source_guard') or settings.contact_enabled))
         prepared_contacts=None
         if include_details and settings.contact_enabled:
             if whole_active:prepared_contacts=contact_targets.prepare(target,mapping,settings,calibration=foot_state['calibration'] if foot_state else None)
-            contacts=contact_targets.apply(target,mapping,settings,data,calibration=foot_state['calibration'] if foot_state else None,prepared=prepared_contacts)
+            contacts=pose_timing.call('contact',contact_targets.apply,target,mapping,settings,data,calibration=foot_state['calibration'] if foot_state else None,prepared=prepared_contacts)
             result['contacts']=contacts;result['warnings'].extend(contacts['warnings'])
             if settings.keyframe:contact_solver.key_touched(target,contacts['touched'],context.scene.frame_current,contacts['properties'])
             if result.get('fit') and contacts['touched']:
@@ -364,7 +414,7 @@ def _apply_current_once(context, settings, joints_override=None, include_details
             if result['fit'].get('source_guard') and not prepared_contacts:whole_active=False
         if whole_active:
             from . import whole_body_fit
-            try:unified=whole_body_fit.refine(target,mapping,settings,data,result['fit'],prepared_contacts,result.get('contacts'))
+            try:unified=pose_timing.call('whole',whole_body_fit.refine,target,mapping,settings,data,result['fit'],prepared_contacts,result.get('contacts'))
             except (ValueError,FloatingPointError,np.linalg.LinAlgError) as exc:unified=dict(enabled=True,accepted=False,reason=str(exc),touched=[])
             result['fit']['whole_body']=unified
             if unified.get('accepted'):
@@ -372,6 +422,26 @@ def _apply_current_once(context, settings, joints_override=None, include_details
                     stale=set(result.get('contacts',{}).get('warnings',[]));result['warnings']=[note for note in result['warnings'] if note not in stale]
                     result['contacts']=unified['final_contacts'];result['warnings'].extend(result['contacts']['warnings'])
                 if settings.keyframe:contact_solver.key_touched(target,unified['touched'],context.scene.frame_current,result.get('contacts',{}).get('properties',[]))
+        if (include_details and data_override is None and getattr(settings,'shoulder_reach',False)
+                and settings.strength==1 and settings.switch_fk and not settings.contact_enabled
+                and result.get('full_rig') and not cropped and not data.get('edited_indices')
+                and data.get('precision_body') and data.get('pose_count',1)==1
+                and not getattr(settings,'fit_video_observations',False)
+                and not getattr(settings,'video_batch_updates',False)):
+            from . import arm_reach
+            try:
+                reach=pose_timing.call('reach',arm_reach.screenshot,target,mapping,settings,data,result.get('fit'))
+            except (KeyError,ValueError,RuntimeError,ArithmeticError) as exc:
+                reach=dict(accepted=False,reason='unavailable',detail=str(exc)[:160])
+                result['warnings'].append('肩带补偿已跳过：'+reach['detail'])
+            result['reach']=reach
+            if reach['accepted']:
+                result['touched']=sorted(set(result.get('touched',[])+reach['touched']))
+                if settings.keyframe:contact_solver.key_touched(target,reach['touched'],context.scene.frame_current)
+                if result.get('fit'):
+                    contact_targets.refresh_fit(target,mapping,result['fit'],contact=False)
+                    if result['fit'].get('source_guard') and reach['stage']=='torso':
+                        result['fit']['source_guard']['torso_preserved']=False
         if foot_state and result.get('feet'):
             result['feet']['contacts']=foot_pose.contact_report(target,mapping,foot_state['calibration'],settings.floor_height)
         if result.get('fit',{}).get('source_guard'):
@@ -399,8 +469,14 @@ def _apply_current_once(context, settings, joints_override=None, include_details
     return result
 
 
+@pose_timing.profile
+def apply_workflow(context,settings):
+    return preview_cache.apply(pose_tools.addon(),context,settings)
+
+
+@pose_timing.profile
 def apply_current(context,settings):
-    result=frame_tools.apply(context,settings,_solve_current)
+    result=frame_tools.apply(context,settings,_solve_current,studio_bridge.frozen)
     result['review_context']=review_tools.context_stamp(settings)
     settings.last_result=json.dumps(result,ensure_ascii=False,default=str)
     if result.get('fit',{}).get('source_guard'):settings.status+='；源三维姿势保护'
@@ -409,6 +485,7 @@ def apply_current(context,settings):
 def _solve_current(context,settings):
     if settings.candidate_state:raise ValueError('请先确认或取消姿势候选预览')
     data=pose_data.read_pose(bpy.path.abspath(settings.json_path)) if settings.json_path else {}
+    pose_timing.observe(data)
     if settings.chosen_candidate:
         if settings.chosen_signature==pose_tools.signature(settings):return pose_tools.apply_chosen(context,settings,data)
         settings.chosen_candidate='';settings.chosen_signature=''
@@ -572,12 +649,29 @@ def ui_part_changed(self,context):
     if self.ui_part!='BODY':self.local_scope=self.ui_part
     if self.ui_part.startswith(('HAND_','ARM_')):self.hand_edit_side=self.ui_part[-1];self.hand_adopt_side=self.ui_part[-1]
 
+HIDDEN_ARM_ITEMS=[('AUTO','自动复核','手腕定位冲突、手部精修失败且原图轮廓不支持垂臂时，尝试背后屈肘'),
+                  ('OFF','保留原姿势','不推测遮挡手臂'),('BACK','背后','肘部朝下时向背后屈肘'),
+                  ('NECK','肩颈后方','肘部抬高时将前臂折回肩颈后方')]
+
 class SPSettings(PropertyGroup):
-    screenshot_hands:EnumProperty(name='截图手部精修',items=[('AUTO','自动 GPU · HaMeR','已准备时自动精修双手；缺少模型或失败保留原观测，不自动下载'),('OFF','关闭自动精修','仅使用身体识别与现有局部观测'),('HAMER','HaMeR · CUDA','每次截图后用专用手部模型精修'),('HAMER_TEXTURE','增强 HaMeR · CUDA','需准备用户提供的增强版权重')],default='AUTO')
+    hidden_arm_l:EnumProperty(name='左手遮挡',items=HIDDEN_ARM_ITEMS,default='AUTO')
+    hidden_arm_r:EnumProperty(name='右手遮挡',items=HIDDEN_ARM_ITEMS,default='AUTO')
+    preview_reuse:BoolProperty(name='复用已验证预览',default=True,description='确认时核对最近一次预览；单侧手势预设或膝踝关节点变化可局部重算')
+    show_render_audit:BoolProperty(name='分部轮廓与遮挡复核',default=False,options={'SKIP_SAVE'})
+    render_refine:BoolProperty(name='角色轮廓反向优化',default=False,description='对照角色网格和原图，综合局部轮廓、前后关系及掌向比较多套姿势。计算较慢')
+    batch_screenshot:BoolProperty(name='合并截图姿势更新',default=True,description='对已识别的 ARP 控制骨按层级更新，保留三轮求解。若自定义绑定出现偏差，可关闭并重新预览')
+    screenshot_quality_mode:EnumProperty(name='截图精度',items=[
+        ('STANDARD','标准','单次身体推理和原有手部流程'),
+        ('ULTRA','极致','SAM 与 RTMW3D 支持多框、镜像和肘膝深度搜索。自动手部会依次比较三套模型'),
+        ('DEEP','深度','实验性慢速模式。SAM 额外检查四个偏移框，自动手部联合比较五个尺度与三套模型')],default='ULTRA')
+    screenshot_hands:EnumProperty(name='截图手部精修',items=[('AUTO','自动 GPU','标准使用 HaMeR，极致逐手比较 HaMeR、增强版和 WiLoR。不自动下载'),('OFF','关闭自动精修','仅使用身体识别与现有局部观测'),('HAMER','HaMeR · CUDA','每次截图后用专用手部模型精修'),('HAMER_TEXTURE','增强 HaMeR · CUDA','需准备用户提供的增强版权重')],default='AUTO')
+    shoulder_reach:BoolProperty(name='肩带可达性补偿',default=True,description='全身应用时优先旋转锁骨，仍够不到时允许上身小幅配合，保留手腕朝向与脚部支撑')
+    shoulder_reach_limit:FloatProperty(name='锁骨旋转上限（度）',default=12.,min=1.,max=20.,description='每侧锁骨的额外旋转限度，单节脊柱最多为此值的四分之一且不超过 3 度')
+    limb_mix_enabled:BoolProperty(name='四肢择优与体型碰撞检查',default=True,description='极致 SAM 完整骨架应用时从可见蒙皮估算碰撞范围，最多比较 256 种组合；不改变原始识别文件')
     preserve_source_pose:BoolProperty(name='保护源三维姿势',default=True,description='完整骨架模式优先保留源深度和躯干，只允许小幅图片微调；手动关节点和显式支撑优先。关闭可恢复自由拟合。')
     hand_adopt_side:EnumProperty(name='采用到',items=[('L','左手','人物自身左手'),('R','右手','人物自身右手'),('BOTH','双手','两个结果都通过检查后采用')],default='L')
     hand_adopt_component:EnumProperty(name='采用范围',items=[('ALL','整手','掌向与手指一同采用'),('PALM','仅掌向','保留现有手指的掌内形状'),('FINGERS','仅手指','保留现有掌向')],default='ALL')
-    ui_section:EnumProperty(name='工作区',items=[('GENERATE','生成','截图和图片转姿势'),('CORRECT','修正','按部位修正与复核'),('ADVANCED','设置','模型、映射与校准'),('LIBRARY','姿势库','本地姿势素材'),('VIDEO','视频','视频识别与动画')],default='GENERATE',options={'SKIP_SAVE'})
+    ui_section:EnumProperty(name='工作区',items=[('GENERATE','生成','截图和图片转姿势'),('CORRECT','修正','按部位修正与复核'),('ADVANCED','设置','模型、映射与校准'),('LIBRARY','姿势库','本地姿势素材'),('VIDEO','视频','视频识别与动画'),('PERF','性能','最近五次预览和打帧的实际耗时')],default='GENERATE',options={'SKIP_SAVE'})
     ui_part:EnumProperty(name='修正部位',items=review_tools.review_data.PARTS,default='BODY',update=ui_part_changed)
     video_issues: CollectionProperty(type=video_review.SPVideoIssue)
     video_issue_index: IntProperty(default=0,min=0)
@@ -595,7 +689,9 @@ class SPSettings(PropertyGroup):
     video_edit_scope: EnumProperty(name='修正部位',items=pose_tools.SCOPES+[('WRIST_L','仅左手腕','只传播左手腕修正，保留前臂与手指通道'),('WRIST_R','仅右手腕','只传播右手腕修正，保留前臂与手指通道')],default='HAND_R')
     video_edit_start: IntProperty(name='起始衔接帧',default=1,min=-1048574,max=1048574)
     video_edit_end: IntProperty(name='结束衔接帧',default=17,min=-1048574,max=1048574)
-    video_input: EnumProperty(name='视频来源',items=[('FILE','本地视频','选择已有视频文件'),('SCREEN','屏幕录制','框选正在播放的视频区域并按指定时长录制')],default='FILE')
+    video_input: EnumProperty(name='视频来源',items=[('FILE','本地视频','选择已有视频文件'),('SCREEN','屏幕录制','框选正在播放的视频区域并按指定时长录制'),('FLOWHMR','FlowHMR FBX','直接导入已识别的 FlowHMR 单人动作')],default='FILE')
+    flowhmr_skip_reference: BoolProperty(name='跳过开头 T/A Pose',default=True,description='跳过出现在第 0 帧或更早的参考姿势')
+    flowhmr_root_motion: BoolProperty(name='传递骨盆位移',default=True,description='把 FBX 中的骨盆位移按角色尺寸传递')
     video_record_seconds: FloatProperty(name='录制时长（秒）',default=5.,min=.5,max=120.)
     video_record_fps: IntProperty(name='录制帧率',default=15,min=1,max=60)
     video_record_identify: BoolProperty(name='录完自动识别',default=True)
@@ -635,10 +731,43 @@ class SPSettings(PropertyGroup):
     library_index: IntProperty(default=0)
     library_search: StringProperty(name='搜索名称 / 标签')
     library_status: StringProperty(default='点击刷新读取本地姿势库')
+    gesture_source: EnumProperty(name='手势',items=gesture_library.PRESET_ITEMS,default='OPEN',update=gesture_library.queue_preview)
+    gesture_target: EnumProperty(name='套用到',items=gesture_library.TARGET_ITEMS,default='R',update=gesture_library.queue_preview)
+    gesture_strength: FloatProperty(name='手势强度',default=1.,min=0.,max=1.,subtype='FACTOR',update=gesture_library.queue_preview)
+    gesture_source_l: EnumProperty(name='左手手势',items=gesture_library.PRESET_ITEMS,default='OPEN',update=gesture_library.queue_preview)
+    gesture_source_r: EnumProperty(name='右手手势',items=gesture_library.PRESET_ITEMS,default='OPEN',update=gesture_library.queue_preview)
+    gesture_strength_l: FloatProperty(name='左手强度',default=1.,min=0.,max=1.,subtype='FACTOR',update=gesture_library.queue_preview)
+    gesture_strength_r: FloatProperty(name='右手强度',default=1.,min=0.,max=1.,subtype='FACTOR',update=gesture_library.queue_preview)
+    gesture_entry_l: StringProperty(options={'HIDDEN'},update=gesture_library.queue_preview)
+    gesture_entry_r: StringProperty(options={'HIDDEN'},update=gesture_library.queue_preview)
+    gesture_entry_name_l: StringProperty(options={'HIDDEN'})
+    gesture_entry_name_r: StringProperty(options={'HIDDEN'})
+    gesture_keyframe: BoolProperty(name='在当前帧打关键帧',default=False)
+    gesture_show_fingers: BoolProperty(name='单指微调',default=False)
+    gesture_quick_open: BoolProperty(name='替换手势',default=False)
+    gesture_finger_side: EnumProperty(name='微调哪只手',items=gesture_library.SIDE_ITEMS[:2],default='R')
+    gesture_finger: EnumProperty(name='手指',items=gesture_library.FINGER_ITEMS,default='index')
+    gesture_curl_l: FloatVectorProperty(name='左手弯曲（°）',size=5,min=-45.,max=45.,update=gesture_library.queue_preview)
+    gesture_curl_r: FloatVectorProperty(name='右手弯曲（°）',size=5,min=-45.,max=45.,update=gesture_library.queue_preview)
+    gesture_spread_l: FloatVectorProperty(name='左手张合（°）',size=5,min=-25.,max=25.,update=gesture_library.queue_preview)
+    gesture_spread_r: FloatVectorProperty(name='右手张合（°）',size=5,min=-25.,max=25.,update=gesture_library.queue_preview)
+    gesture_opposition_l: FloatProperty(name='左拇指对掌（°）',min=-35.,max=35.,update=gesture_library.queue_preview)
+    gesture_opposition_r: FloatProperty(name='右拇指对掌（°）',min=-35.,max=35.,update=gesture_library.queue_preview)
+    gesture_diameter_l: FloatProperty(name='左手握持直径',min=0.,soft_max=.2,subtype='DISTANCE',unit='LENGTH',precision=3,update=gesture_library.queue_preview)
+    gesture_diameter_r: FloatProperty(name='右手握持直径',min=0.,soft_max=.2,subtype='DISTANCE',unit='LENGTH',precision=3,update=gesture_library.queue_preview)
+    gesture_items: CollectionProperty(type=pose_library.SPLibraryItem)
+    gesture_index: IntProperty(default=0,update=gesture_library.queue_preview)
+    gesture_search: StringProperty(name='搜索手势')
+    gesture_status: StringProperty(default='刷新读取已保存的手势')
     fresh_pose_start: BoolProperty(name='新图 / 新帧从角色基准开始',default=True,description='清除上一姿势的骨盆位移和手指残留；关闭后在当前动画姿势基础上叠加')
     ground_mode: EnumProperty(name='接地脚',items=[('BOTH','双脚',''),('L','仅左脚',''),('R','仅右脚','')],default='BOTH')
     foot_side: EnumProperty(name='脚部',items=[('L','人物左脚',''),('R','人物右脚','')],default='L')
     foot_refine_report: StringProperty(options={'HIDDEN'})
+    mesh_contact_mode: EnumProperty(name='手部网格精修',items=[
+        ('OFF','关闭','保留原始求解结果'),
+        ('PUSH','减少穿模','仅尝试退出身体或衣物表面的浅层穿入'),
+        ('FIT','减少穿模并贴近','同时尝试缩小不足约一成掌宽的间隙，可能误判悬空动作')],
+        default='OFF')
     contact_enabled: BoolProperty(name='独立手脚接触',default=False,description='在图片拟合后求解用户指定的接触目标；脚部支撑替代旧接地选项')
     support_l: EnumProperty(name='左脚',items=[('FREE','自由','保留识别姿势'),('FLOOR','地面','鞋底位于地面高度'),('ELEVATED','高处支撑','鞋底位于指定高度')],default='FREE')
     support_r: EnumProperty(name='右脚',items=[('FREE','自由','保留识别姿势'),('FLOOR','地面','鞋底位于地面高度'),('ELEVATED','高处支撑','鞋底位于指定高度')],default='FREE')
@@ -682,6 +811,9 @@ class SPSettings(PropertyGroup):
     hand3d_video_backend: EnumProperty(name='视频手部模型',items=[('LOCAL','现有手部流程','保持当前视频手部识别'),('WILOR','WiLoR · CUDA 三维','按采样帧重建手部，使用同一常驻模型'),('HAMER','HaMeR · CUDA 三维','按采样帧重建手部，使用同一常驻模型')],default='LOCAL')
     hand3d_mano: StringProperty(name='MANO_RIGHT.pkl',subtype='FILE_PATH',description='按 MANO 官方授权下载的文件；不会随插件分发')
     hand3d_precision: BoolProperty(name='截图精修使用原图与原生旋转',default=True,description='核验原始图片后保留手部像素，保存 MANO 关节旋转；仅影响截图手部精修')
+    finger_surface: BoolProperty(name='手指表面防穿插',default=True,update=gesture_library.queue_preview,description='使用可见蒙皮检查指间和指掌穿插。捏取或 OK 手势按指腹表面贴合，手动微调优先')
+    finger_surface_limit: FloatProperty(name='单关节修正上限（度）',default=12.,min=1.,max=20.,update=gesture_library.queue_preview)
+    hand_anatomy: BoolProperty(name='ManoTorch 手指解剖优化',default=True,description='全强度静态 MANO 手部逐指比较旋转约束和原图投影，手动编辑和手势预设优先。需要独立手部环境安装 ManoTorch')
     hand_native_roll: BoolProperty(name='采用原生指骨扭转',default=True,description='有 MANO 原生数据时保留指根等可转动关节的轴向旋转；自动处理中间和末端指节仍限制为弯曲')
     hand3d_comparison: StringProperty(subtype='FILE_PATH')
     hand_refine_report: StringProperty(subtype='FILE_PATH')
@@ -763,6 +895,10 @@ class SPSettings(PropertyGroup):
     show_advanced: BoolProperty(name='识别与深度选项',default=False)
     status: StringProperty(default='选择角色和截图开始；也可直接使用手动关节点')
     last_log: StringProperty()
+    performance_log: StringProperty(options={'HIDDEN','SKIP_SAVE'})
+    perf_details: BoolProperty(name='显示跳过的步骤',default=True,options={'SKIP_SAVE'})
+    perf_history: BoolProperty(name='最近五次',default=False,options={'SKIP_SAVE'})
+    generate_details: BoolProperty(name='识别详情',default=False,options={'SKIP_SAVE'})
     last_result: StringProperty()
     quality_warnings: StringProperty()
     auto_depth_select: BoolProperty(name='自动比较三维深度候选',default=True,description='在共同相机下结合图像、关节结构、源深度与明确接触目标评估；优势不足保留默认候选，有歧义需复核')
@@ -994,7 +1130,7 @@ class SP_OT_detect(Operator):
                 s.status = f"识别完成：{data['pose_count']} 人，已选择第 {data['person_index']+1} 人；{len(low)} 个低可见度关节"
                 hand_tools.screenshot_status(s,data,result)
                 pose_library.detected(scene)
-            start_job(context.scene,[runtime_python(),HERE/'worker_screenshot.py','--backend',settings.backend,'--hand-mode',settings.screenshot_hands,'--progress',out/'progress.json','--image',source,'--model',model,
+            start_job(context.scene,[runtime_python(),HERE/'worker_screenshot.py','--backend',settings.backend,'--quality',settings.screenshot_quality_mode,'--hand-mode',settings.screenshot_hands,'--progress',out/'progress.json','--image',source,'--model',model,
                       '--output',result,'--overlay',overlay,'--person-index',str(settings.person_index-1),
                       '--max-poses','4','--confidence',str(settings.confidence)]+(sam_root_args() if settings.backend=='SAM3D' else []),'识别截图',done)
             if _JOB:_JOB['progress']=out/'progress.json'
@@ -1037,7 +1173,7 @@ class SP_OT_clipboard(Operator):
                 state.status=f"截图识别完成：{data['pose_count']} 人；{len(low)} 个低可见度关节"
                 hand_tools.screenshot_status(state,data,result)
                 pose_library.detected(scene)
-            start_job(context.scene,[runtime_python(),HERE/'capture_worker.py','--hand-mode',s.screenshot_hands,'--progress',out/'progress.json','--image-output',image,'--output',result,'--overlay',overlay,'--status',status,'--model',model,'--backend',s.backend,'--delay','0','--person-index',str(s.person_index-1),'--confidence',str(s.confidence)]+(sam_root_args() if s.backend=='SAM3D' else []), '框选截图并识别',done)
+            start_job(context.scene,[runtime_python(),HERE/'capture_worker.py','--quality',s.screenshot_quality_mode,'--hand-mode',s.screenshot_hands,'--progress',out/'progress.json','--image-output',image,'--output',result,'--overlay',overlay,'--status',status,'--model',model,'--backend',s.backend,'--delay','0','--person-index',str(s.person_index-1),'--confidence',str(s.confidence)]+(sam_root_args() if s.backend=='SAM3D' else []), '框选截图并识别',done)
             if _JOB:_JOB['progress']=out/'progress.json'
         except Exception as exc:
             self.report({'ERROR'},str(exc));return {'CANCELLED'}
@@ -1335,7 +1471,7 @@ CLASSES=video_review.CLASSES+(pose_library.SPLibraryItem,pose_tools.SPCandidateI
          SP_OT_apply,SP_OT_restore,SP_OT_import,SP_OT_export,SP_OT_result,SP_OT_log,SP_OT_overlay,SP_OT_image_editor,SP_OT_source,SP_OT_reset_orientation)+pose_tools.OPERATORS+multiview_tools.OPERATORS+hand_tools.OPERATORS+hand_preview.OPERATORS+character_tools.OPERATORS+direct_tools.OPERATORS+contact_targets.OPERATORS+foot_tools.OPERATORS+pose_library.OPERATORS+video_tools.OPERATORS+rgb_contact.OPERATORS+review_tools.OPERATORS+ui.PANELS
 
 
-CLASSES=CLASSES+(SP_OT_transfer_diagnosis,)+camera_tools.OPERATORS
+CLASSES=CLASSES+(SP_OT_transfer_diagnosis,)+camera_tools.OPERATORS+gesture_library.OPERATORS+flowhmr_video.OPERATORS
 
 
 def register():
@@ -1345,23 +1481,42 @@ def register():
     # registering any operator. Keep sole anchors and their contact behavior.
     import importlib
     for name in ('pose_data','fit_math','orientation_math','hand_edit_data','retarget','preview',
-                 'contact_solver','hand_presets','projection_fit','orientation',
+                 'contact_solver','mesh_contact','hand_presets','projection_fit','orientation',
                  'foot_pose','full_rig','finger_pose','source_rig','contact_math','foot_source',
-                 'screenshot_quality','screenshot_diagnostics','review_data','depth_selection','hand_selection','source_fit_math','source_fit','camera_data','perspective_math',
+                 'screenshot_quality','screenshot_diagnostics','review_data','depth_selection','hand_selection','target_profile','source_fit_math','source_fit','camera_data','perspective_math',
                  'perspective_fit','head_math','torso_math','torso_fit','whole_body_math','whole_body_fit','hand3d','hand_geometry','hand_precision','diagnostic_report'):
         importlib.reload(importlib.import_module('.'+name,PACKAGE))
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    bpy.types.Object.sp_target_profile=EnumProperty(name='角色类型',items=[
+        ('LEGACY','通用','沿用原有适配设置'),
+        ('ANIME','二次元','根据角色与源骨长的相对比例加强投影方向约束，保留角色原骨长'),
+        ('REALISTIC','写实','加强原三维旋转保护，限制照片贴合对肢体的改动')],default='LEGACY')
     bpy.types.Scene.screenshot_pose=PointerProperty(type=SPSettings)
+    if gesture_library.before_frame not in bpy.app.handlers.frame_change_pre:bpy.app.handlers.frame_change_pre.append(gesture_library.before_frame)
+    if gesture_library.before_save not in bpy.app.handlers.save_pre:bpy.app.handlers.save_pre.append(gesture_library.before_save)
     if animation_preview.before_frame not in bpy.app.handlers.frame_change_pre:bpy.app.handlers.frame_change_pre.append(animation_preview.before_frame)
     if video_review.frame_change not in bpy.app.handlers.frame_change_pre:bpy.app.handlers.frame_change_pre.append(video_review.frame_change)
     if video_review.after_frame not in bpy.app.handlers.frame_change_post:bpy.app.handlers.frame_change_post.append(video_review.after_frame)
     if video_review.save_pre not in bpy.app.handlers.save_pre:bpy.app.handlers.save_pre.append(video_review.save_pre)
+    if flowhmr_video.before_save not in bpy.app.handlers.save_pre:bpy.app.handlers.save_pre.append(flowhmr_video.before_save)
     if on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(on_load_pre)
+    for handlers in (bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre,bpy.app.handlers.frame_change_pre):
+        if preview_cache.clear not in handlers:handlers.append(preview_cache.clear)
+    studio_bridge.start()
 
 
 def unregister():
+    preview_cache.clear()
+    for handlers in (bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre,bpy.app.handlers.frame_change_pre):
+        if preview_cache.clear in handlers:handlers.remove(preview_cache.clear)
+    studio_bridge.stop()
+    if flowhmr_video.before_save in bpy.app.handlers.save_pre:bpy.app.handlers.save_pre.remove(flowhmr_video.before_save)
+    gesture_library.before_save()
+    if bpy.app.timers.is_registered(gesture_library.update_preview):bpy.app.timers.unregister(gesture_library.update_preview)
+    for handlers,callback in ((bpy.app.handlers.frame_change_pre,gesture_library.before_frame),(bpy.app.handlers.save_pre,gesture_library.before_save)):
+        if callback in handlers:handlers.remove(callback)
     review_tools.clear()
     video_review.clean()
     for handlers,callback in ((bpy.app.handlers.frame_change_pre,video_review.frame_change),(bpy.app.handlers.frame_change_post,video_review.after_frame),(bpy.app.handlers.save_pre,video_review.save_pre)):
@@ -1378,6 +1533,7 @@ def unregister():
         bpy.app.timers.unregister(poll_job)
     if on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(on_load_pre)
+    del bpy.types.Object.sp_target_profile
     del bpy.types.Scene.screenshot_pose
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

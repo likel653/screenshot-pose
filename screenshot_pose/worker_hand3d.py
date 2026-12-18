@@ -50,7 +50,7 @@ def preview(base, candidates, reports, path):
         '<style>body{background:#151b28;color:#e9efff;font:16px system-ui;margin:32px}'
         'main{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:24px}'
         'section{background:#222c40;padding:20px;border-radius:16px}img{width:100%}p{line-height:1.8}</style>'
-        '<h1>同图手部三维重建对比</h1><p>左右均指人物自身；对比不会自动选择赢家或应用角色。'
+        '<h1>同图手部三维重建对比</h1><p>左右均指人物自身；对比图展示各模型原始候选，当前采用结果见插件面板。'
         '未采用的手保留原始数据，不作为该模型识别成功。投影一致不等于深度正确。</p><main>' +
         ''.join(sections) + '</main>', encoding='utf8')
 

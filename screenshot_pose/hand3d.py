@@ -271,7 +271,7 @@ class Session:
             raise RuntimeError('三维手部会话已关闭')
         request = dict(backend=backend, image=str(image), boxes=[v['box'] for v in locations],
                        right=[v['right'] for v in locations],locations=locations,
-                       screenshot_precision=self.screenshot_precision,
+                       screenshot_precision=self.screenshot_precision,deep_review=hasattr(self,'review_variants'),
                        original_image=getattr(self,'original_image',None))
         try:
             self.process.stdin.write((json.dumps(request, ensure_ascii=True) + '\n').encode('utf8'))
@@ -343,6 +343,10 @@ def refine(data, backend, session, sides=('L', 'R')):
                             candidates.append(None)
                             crop_reports.append(dict(expansion=variant.get('crop_expansion',2.),valid=False,reason=str(exc)))
                     valid_indices=[i for i,c in enumerate(candidates) if c is not None]
+                    # Extra scales can refine a trusted detection, never establish one.
+                    bank_indices=valid_indices
+                    if hasattr(session,'review_variants'):
+                        valid_indices=[i for i in valid_indices if i<3]
                     if not valid_indices:raise ValueError(crop_reports[0].get('reason','手部候选均无效'))
                     if len(variants)>1 and candidates[0] is None and len(valid_indices)<2:
                         raise ValueError('多裁剪结果缺乏一致的手部定位，保留原观测')
@@ -363,6 +367,9 @@ def refine(data, backend, session, sides=('L', 'R')):
                         hd['crop_selection']=dict(chosen=index,candidates=crop_reports,
                             reason='regional_multi_crop_agreement' if regional else 'independent_2d_evidence' if index!=valid_indices[0] else 'keep_default_without_clear_evidence',
                             model_accuracy_validated=False)
+                    if hasattr(session,'review_variants') and not regional:
+                        session.review_variants[side]=[(i,candidates[i]) for i in bank_indices
+                            if candidates[i]['localization']['source']!=REGIONAL_SOURCE]
                     hands[side] = hd
                     reports[side] = dict(adopted=True, source=hd['source'], backend=backend,
                                          confidence=hd['confidence'], has_21_points=True,

@@ -37,7 +37,7 @@ class PersonNotFound(ValueError):
  pass
 
 
-def detect(image,model,output,overlay,person_index=0,max_poses=4,confidence=.5,native_root_path=None,engines=None,continuity=None,camera_calibration=None,screenshot_checks=False,reference_device='cuda'):
+def detect(image,model,output,overlay,person_index=0,max_poses=4,confidence=.5,native_root_path=None,engines=None,continuity=None,camera_calibration=None,screenshot_checks=False,reference_device='cuda',precision_stage=None,deep_review=False):
  try:from .person_detector import make_detector
  except ImportError:from person_detector import make_detector
  root=Path(native_root_path) if native_root_path else native_root()
@@ -88,7 +88,16 @@ def detect(image,model,output,overlay,person_index=0,max_poses=4,confidence=.5,n
   text=log.read_text(encoding='utf-8',errors='replace')
  wall=time.perf_counter()-start
  if 'Vulkan' not in text:raise RuntimeError('SAM 日志未确认 GPU，已停止')
- raw=read_result(result);np.savez_compressed(output.with_suffix('.sam.npz'),**raw)
+ raw=read_result(result);report=None;depth_views=[]
+ if precision_stage:
+  try:
+   try:from . import precision
+   except ImportError:import precision
+   command=[exe,'--worker',module,'Vulkan','0','-',*assets,'8']
+   raw,report=precision.review_body(raw,reference,rgb,box,camera,command,env,output,precision_stage,depth_views,deep=deep_review)
+  except Exception as exc:
+   report=dict(selected='original',completed=['original'],failures={'review':str(exc)[:180]})
+ np.savez_compressed(output.with_suffix('.sam.npz'),**raw)
  data=sam_data.convert(raw,reference,camera=dict(intrinsics=camera,method=camera_method))
  if screenshot_checks:
   sam_data.check_screenshot_observations(data,raw)
@@ -98,6 +107,24 @@ def detect(image,model,output,overlay,person_index=0,max_poses=4,confidence=.5,n
  data['image']=dict(path=str(processed),original_path=str(original),width=w,height=h)
  match=re.search(r'TIMING body_infer_ms ([0-9.]+)',text)
  data['runtime']=dict(device='vulkan',model='SAM 3D Body DINOv3 F32',inference_ms=inference_ms if inference_ms is not None else float(match[1]) if match else None,process_wall_seconds=wall,reference=reference['runtime'],native_result=str(result),native_log=str(log),persistent_session=bool(engines))
+ if report:
+  data['runtime']['body_review_wall_seconds']=time.perf_counter()-start
+  data['precision_body']=report
+  if report['selected']!='original':
+   data['runtime']['native_result']=str(Path(report['directory'])/(report['selected']+'.bin'))
+   data['runtime']['native_log']=str(Path(report['directory'])/'sam.log')
+  if len(depth_views)>=2:
+   precision_stage('肢体深度多解搜索 · 轮廓、遮挡与相机复核')
+   try:
+    try:from . import depth_search
+    except ImportError:import depth_search
+    data=depth_search.refine(data,depth_views,native=True,rgb=rgb)
+    try:from . import limb_mix
+    except ImportError:import limb_mix
+    data['limb_views']=limb_mix.pack(report,depth_views)
+   except Exception as exc:
+    data.setdefault('backend_warnings',[]).append('深度复核失败，保留原骨架：'+str(exc)[:140])
+  if report['failures']:data.setdefault('backend_warnings',[]).append('身体复核部分失败，请查看极致识别报告')
  if continuity:continuity.commit(data)
  worker.save_png(worker.draw_overlay(im,data['landmarks'],.35,person_index),overlay);worker.write_json(output,data)
  return data

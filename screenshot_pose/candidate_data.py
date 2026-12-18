@@ -1,6 +1,6 @@
 """Describe real available predictions; never fabricate alternate poses."""
 import copy
-LABELS={'sam3d_mhr_depth':'SAM 三维深度','rtmw3d_relative_depth':'RTMW3D 三维深度','mediapipe_estimate':'MediaPipe 深度','flat_fallback':'平面深度','multihmr_anny_depth':'Anny 三维深度','sam3d_multiview_depth':'多图辅助 · 三维深度'}
+LABELS={'depth_before_search':'深度搜索前 · 原始结果','sam3d_mhr_depth':'SAM 三维深度','rtmw3d_relative_depth':'RTMW3D 三维深度','mediapipe_estimate':'MediaPipe 深度','flat_fallback':'平面深度','multihmr_anny_depth':'Anny 三维深度','sam3d_multiview_depth':'多图辅助 · 三维深度'}
 def available(data,edited=False):
  result=[]
  if data.get('full_skeleton') and not data.get('edited_indices') and not edited:

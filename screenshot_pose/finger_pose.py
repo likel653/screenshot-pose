@@ -60,6 +60,26 @@ def limit_targets(targets,initial,hinges,strength):
   targets[name]=targets[parent]@offset@Quaternion(axis,angle)
 
 def apply(rig,mapping,settings,data,calibration):
+ report=_apply(rig,mapping,settings,data,calibration)
+ if getattr(settings,'hand_anatomy',False):
+  from . import anatomy_review
+  import subprocess
+  try:
+   anatomy_review.apply(rig,mapping,settings,data,calibration,report)
+  except (OSError,ValueError,RuntimeError,KeyError,IndexError,TypeError,ArithmeticError,subprocess.SubprocessError) as exc:
+   report['anatomy_error']=str(exc)[:160]
+  if report.get('anatomy_error'):
+   report['warnings'].append('手指解剖优化跳过：'+report['anatomy_error'])
+ if getattr(settings,'finger_surface',False):
+  import bpy
+  from . import finger_surface
+  for side,info in report['hands'].items():
+   if info.get('joints')==15:
+    finger_surface.automatic(bpy.context,rig,mapping,settings,data,report,side)
+ return report
+
+
+def _apply(rig,mapping,settings,data,calibration):
  report={'touched':[],'properties':[],'warnings':[],'hands':{},'dependent_bones':[]}
  strength=settings.strength*settings.hand_strength
  if strength<=0:return report
@@ -145,7 +165,7 @@ def apply(rig,mapping,settings,data,calibration):
   if len(used)==5 and 'fingers_grasp' in hand:hand['fingers_grasp']=0.;report['properties'].append((hand.name,'fingers_grasp'))
   retarget._update(rig)
   limit_targets(targets,initial,hinges,strength)
-  ordered=retarget.absolute_targets(rig,targets,batch=getattr(settings,'video_batch_updates',False),offset_controls=offset_controls)
+  ordered=retarget.screenshot_targets(rig,targets,settings,explicit_batch=getattr(settings,'batch_fingers',False),offset_controls=offset_controls)
   errors={}
   for name in ordered:
    err=rig.pose.bones[name].matrix.to_quaternion().rotation_difference(targets[name]).angle

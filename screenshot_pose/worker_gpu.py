@@ -51,7 +51,7 @@ def make_document(xy,raw,scores,size,image,original):
  data['orientation']=local
  return data
 
-def detect(image,model,output,overlay,person_index=0,max_poses=4,confidence=.5,device='cuda',profile=False,engines=None,person_box=None,continuity=None):
+def detect(image,model,output,overlay,person_index=0,max_poses=4,confidence=.5,device='cuda',profile=False,engines=None,person_box=None,continuity=None,precision_stage=None):
  import onnxruntime as ort
  try:from .person_detector import make_detector
  except ImportError:from person_detector import make_detector
@@ -109,6 +109,15 @@ def detect(image,model,output,overlay,person_index=0,max_poses=4,confidence=.5,d
    except ImportError:from local_pose_worker import infer
    data=infer(data,root,engines=engines,continuity=continuity)
   except Exception as exc:data.setdefault('backend_warnings',[]).append('局部精修不可用，保留 GPU 三维结果：'+str(exc)[:100])
+ if precision_stage and data.get('reference_2d_source')=='rtmw_384x288':
+  precision_stage('RTMW3D 多框深度、轮廓与相机复核')
+  try:
+   try:from . import depth_search
+   except ImportError:import depth_search
+   views=depth_search.rtmw_views(data,pose,bgr,boxes[person_index],lift_points)
+   data=depth_search.refine(data,views,native=False,rgb=np.asarray(im))
+  except Exception as exc:
+   data.setdefault('backend_warnings',[]).append('深度搜索失败，保留原观测：'+str(exc)[:140])
  data['runtime']['total_seconds']=time.perf_counter()-start
  worker.save_png(worker.draw_overlay(im,data['landmarks'],.35,person_index),overlay);worker.write_json(output,data);return data
 

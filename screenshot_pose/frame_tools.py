@@ -45,13 +45,14 @@ def accept(s):
  s.pose_candidates.clear();s.hand_palm_options.clear();s.hand_palm_active_index=-1
  for name in ('head_yaw','head_pitch','head_roll','palm_roll_l','palm_roll_r'):setattr(s,name,0.)
  s.palm_flip_l=False;s.palm_flip_r=False;s.hand_candidate_l='0';s.hand_candidate_r='0';s.hand_left='NONE';s.hand_right='NONE'
-def apply(context,s,solve):
+def apply(context,s,solve,frozen=None):
  global RUNNING
+ from . import pose_timing
  a=addon()
  if RUNNING or not s.target or s.strength==0:return solve(context,s)
  if s.candidate_state:raise ValueError('请先确认或取消当前预览')
- a.animation_preview.end(s.target)
- rig=s.target;data=a.pose_data.read_pose(bpy.path.abspath(s.json_path));original=a.retarget.snapshot_pose(rig)
+ pose_timing.call('prepare',a.animation_preview.end,s.target)
+ rig=s.target;data=pose_timing.call('prepare',a.pose_data.read_pose,bpy.path.abspath(s.json_path));original=a.retarget.snapshot_pose(rig)
  backup=rig.get('screenshot_pose_backup');last=s.last_result;old_init=rig.get('sp_frame_context');keyframe=s.keyframe
  if not s.mapping:a.set_mapping(s)
  mapping=a.pose_tools.mapping_for(s);names=controls(s);finger_names=set()
@@ -68,7 +69,7 @@ def apply(context,s,solve):
    for i in (1,2,3):
     b=a.finger_pose.control(rig,f,i,side)
     if b and b.name in names:finger_names.add(b.name)
- signature=a.character_tools.fingerprint(rig);baseline=json.loads(rig.get('sp_pose_baseline','null'))
+ signature=pose_timing.call('prepare',a.character_tools.fingerprint,rig);baseline=json.loads(rig.get('sp_pose_baseline','null'))
  if not baseline or baseline.get('signature')!=signature:
   seed=json.loads(backup) if backup else original
   baseline=dict(signature=signature,bones={n:seed['bones'].get(n,original['bones'][n]) for n in names})
@@ -99,11 +100,22 @@ def apply(context,s,solve):
     initialized.append(name)
    a.retarget._update(rig)
   if not backup:rig['screenshot_pose_backup']=json.dumps(original)
-  s.keyframe=False;result=solve(context,s);solved=a.retarget.snapshot_pose(rig)
+  s.keyframe=False
+  if frozen:
+   # Bake the inspected channels without re-solving over the user's edits.
+   pose,result=frozen
+   a.retarget.restore_pose(rig,pose,update=False,restore_animation=False)
+  else:result=solve(context,s)
+  if not frozen and getattr(s,'mesh_contact_mode','OFF')!='OFF' and not getattr(s,'video_batch_updates',False):
+   from . import mesh_contact
+   pose_timing.call('mesh',mesh_contact.refine,context,s,mapping,result)
+  profile=getattr(rig,'sp_target_profile','LEGACY')
+  result['target_profile']=dict(requested=profile,applied=result.get('fit',{}).get('source_guard',{}).get('profile','NONE'))
+  solved=a.retarget.snapshot_pose(rig)
   # Return original animation ownership, then bake the final result once. No
   # intermediate candidate or unfinished body solve is written to the Action.
   a.retarget.restore_pose(rig,original)
-  if keyframe:created=a.pose_tools.copy_action(rig,original)
+  if keyframe:created=pose_timing.call('key',a.pose_tools.copy_action,rig,original)
   action=rig.animation_data.action if rig.animation_data else None
   solved['action']=action.name if action else None
   slot=getattr(rig.animation_data,'action_slot',None) if rig.animation_data else None
@@ -115,7 +127,7 @@ def apply(context,s,solve):
   touched={n for n in initialized if '_base.' not in n};properties=[]
   touched.update(result.get('touched',[]))
   touched.update(r.bone for r in s.mapping if r.enabled and r.role in result.get('applied',[]))
-  for key in ('full_rig','contact','feet','orientation','fingers','contacts','fit'):
+  for key in ('full_rig','contact','feet','orientation','fingers','contacts','fit','mesh_contact'):
    section=result.get(key,{})
    touched.update(section.get('touched',[]));properties.extend(section.get('properties',[]))
   for name in names:
@@ -123,8 +135,15 @@ def apply(context,s,solve):
    if now['matrix_basis']!=before['matrix_basis']:touched.add(name)
    for key,value in now['properties'].items():
     if key in before['properties'] and (keyframe or before['properties'][key]!=value):properties.append((name,key))
+  if frozen:
+   touched.update(result.get('preview_controls',[]))
+   properties.extend(result.get('preview_properties',[]))
+   properties.extend(result.get('local_update',{}).get('properties',[]))
+  if not keyframe:
+   result['preview_controls']=sorted(touched)
+   result['preview_properties']=[list(p) for p in sorted(set(map(tuple,properties)))]
   if keyframe:
-   a.contact_solver.key_touched(rig,touched,context.scene.frame_current,list(set(tuple(p) for p in properties)))
+   pose_timing.call('key',a.contact_solver.key_touched,rig,touched,context.scene.frame_current,list(set(tuple(p) for p in properties)))
    for key in solved.get('object_properties',{}):rig.keyframe_insert(data_path=a.retarget.object_property_path(key),frame=context.scene.frame_current,group='MHX FK switches')
    object_paths={a.retarget.object_property_path(k) for k in solved.get('object_properties',{})}
    object_paths.update(a.retarget.location_switch_paths(rig,a.pose_tools.mapping_for(s)))
@@ -135,11 +154,13 @@ def apply(context,s,solve):
    for t in rig.animation_data.nla_tracks if rig.animation_data else ():
     if t.name in nla:t.mute=nla[t.name]
   else:
-   result['animation_preview']=a.animation_preview.begin(rig,original,solved,names|touched|{n for n,k in properties},nla,context.scene.frame_current)
+   result['animation_preview']=pose_timing.call('preview',a.animation_preview.begin,rig,original,solved,names|touched|{n for n,k in properties},nla,context.scene.frame_current)
   rig['sp_frame_context']=json.dumps(token,sort_keys=True)
   result['frame_isolation']=dict(frame=token['frame'],fresh=fresh,initialized=initialized,final_pose_baked_once=keyframe)
   s.last_result=json.dumps(result,ensure_ascii=False,default=str)
   s.status=f'已应用第 {token["frame"]} 帧'+('并打关键帧' if keyframe else '（临时姿势；换帧恢复原动画）')
+  if profile!='LEGACY':
+   s.status+='；'+(('二次元' if profile=='ANIME' else '写实')+'适配已使用' if result['target_profile']['applied']==profile else '未使用角色适配，请检查完整骨架与投影设置')
   return result
  except Exception:
   for t in rig.animation_data.nla_tracks if rig.animation_data else ():

@@ -12,6 +12,8 @@ def context_stamp(s,digest=None):
     a=addon();options=set(a.pose_library.OPTIONS)|set(a.character_tools.FIELDS)|{'strength','head_strength','hand_strength','orientation_threshold','foot_threshold','contact_enabled','ground_feet','support_l','support_r','hand_contact_l','hand_contact_r'}
     options.update(('floor_height','support_height_l','support_height_r','support_move_pelvis','support_pelvis_limit','keyframe'))
     params={k:getattr(s,k) for k in sorted(options) if k!='keyframe'}
+    params['target_profile']=getattr(s.target,'sp_target_profile','LEGACY')
+    params['mesh_contact_mode']=getattr(s,'mesh_contact_mode','OFF')
     params['targets']={k:(getattr(s,k).name,[list(row) for row in getattr(s,k).matrix_world]) if getattr(s,k) else None for k in ('support_target_l','support_target_r','knee_target_l','knee_target_r','hand_target_l','hand_target_r')}
     return dict(signature=digest if digest is not None else document(s)[1],target=s.target.name if s.target else '',frame=bpy.context.scene.frame_current,
         settings=hashlib.sha256(json.dumps(params,sort_keys=True).encode()).hexdigest(),mapping=[(r.role,r.bone,r.enabled,bool(s.target and r.bone in s.target.pose.bones)) for r in s.mapping])
@@ -58,11 +60,13 @@ class SP_OT_review_focus(Operator):
         s.ui_section='CORRECT';s.ui_part=self.part
         if self.part!='BODY':s.local_scope=self.part
         if self.part.startswith(('HAND_','ARM_')):s.hand_edit_side=self.part[-1]
+        if self.fix=='GESTURE':s.gesture_quick_open=True
         if self.fix=='MAPPING':s.ui_section='ADVANCED'
         elif self.fix=='CALIBRATION':s.ui_section='ADVANCED'
         elif self.fix in ('CANDIDATES','FIT'):s.ui_part='BODY'
         s.status='已定位'+review_data.LABELS[self.part]+'；请使用下方对应工具复核'
         panel={'MAPPING':'SP_PT_mapping','CALIBRATION':'SP_PT_character','IMAGE':'SP_PT_tools','HAND':'SP_PT_hand_edit','FEET':'SP_PT_feet','CANDIDATES':'SP_PT_candidates','FIT':'SP_PT_fit','LOCAL':'SP_PT_orientation'}.get(self.fix)
+        if self.fix=='GESTURE':panel='SP_PT_hand_edit'
         if self.fix=='IMAGE':s.ui_section='ADVANCED'
         if self.fix=='FEET' and not self.part.startswith('LEG_'):panel='SP_PT_fit';s.ui_part='BODY'
         if self.fix=='HAND' and not self.part.startswith(('HAND_','ARM_')):panel='SP_PT_hand_models';s.ui_section='ADVANCED'
@@ -81,11 +85,52 @@ class SP_OT_workflow_apply(Operator):
         a=addon();s=context.scene.screenshot_pose;old=s.keyframe
         try:
             if a._JOB or s.candidate_state or a.video_review.active():raise ValueError('请先结束当前任务或预览')
-            s.keyframe=self.action=='KEYFRAME';a.apply_current(context,s)
+            s.keyframe=self.action=='KEYFRAME';a.apply_workflow(context,s)
             result=a.pose_tools.last_result(s);result['review_context']=context_stamp(s)
             s.last_result=json.dumps(result,ensure_ascii=False)
         except Exception as exc:self.report({'ERROR'},str(exc));return {'CANCELLED'}
         finally:s.keyframe=old
         return {'FINISHED'}
 
-OPERATORS=(SP_OT_review_focus,SP_OT_review_refresh,SP_OT_workflow_apply)
+class SP_OT_perf_copy(Operator):
+    bl_idname='screenshot_pose.perf_copy'
+    bl_label='复制性能报告'
+    bl_description='将最近一次的角色、文件名、阶段耗时和跳过原因复制到剪贴板'
+    def execute(self,context):
+        from . import pose_timing
+        records=pose_timing.history(context.scene.screenshot_pose)
+        if not records:return {'CANCELLED'}
+        data=records[0]
+        lines=[f"Screenshot Pose · {data['time']} · {data['mode']} · {data['target']} · 帧 {data['frame']}",
+               data['image'],f"应用耗时 {data['total_ms']:.2f} ms（不含图片识别与视口绘制）"]
+        if data['error']:lines.append(data['error'])
+        for item in data['rows']:
+            elapsed=f"{item['ms']:.2f} ms / {item['calls']} 次" if item['calls'] else '—'
+            lines.append(f"{item['label']}  {elapsed}  {item['state']}  {item['note']}")
+        for group in data.get('scene_sources',[]):
+            lines.append(f"场景更新 / {group['label']}  {group['ms']:.2f} ms / {group['calls']} 次")
+        context.window_manager.clipboard=chr(10).join(lines)
+        self.report({'INFO'},'性能报告已复制')
+        return {'FINISHED'}
+
+
+class SP_OT_perf_open(Operator):
+    bl_idname='screenshot_pose.perf_open'
+    bl_label='独立查看性能报告'
+    bl_description='在默认浏览器打开本地报告快照，无需联网'
+    def execute(self,context):
+        from . import pose_timing,performance_page
+        import tempfile
+        logs=pose_timing.history(context.scene.screenshot_pose)
+        if not logs:return {'CANCELLED'}
+        try:
+            with tempfile.NamedTemporaryFile(mode='w',encoding='utf8',prefix='ScreenshotPose-',suffix='.html',
+                                             dir=bpy.app.tempdir,delete=False) as f:
+                f.write(performance_page.render(logs))
+            return bpy.ops.wm.url_open(url=Path(f.name).as_uri())
+        except (OSError,ValueError,RuntimeError) as exc:
+            self.report({'ERROR'},str(exc))
+            return {'CANCELLED'}
+
+
+OPERATORS=(SP_OT_review_focus,SP_OT_review_refresh,SP_OT_workflow_apply,SP_OT_perf_copy,SP_OT_perf_open)

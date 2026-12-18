@@ -4,10 +4,10 @@ import numpy as np
 from mathutils import Matrix,Vector
 from . import retarget,projection_fit,contact_solver,camera_data,torso_math
 
-def controls_for(rig,mapping,strength=1.,allow_shoulders=True,limit_degrees=12.,respect_locks=False):
+def controls_for(rig,mapping,strength=1.,allow_shoulders=True,limit_degrees=12.,respect_locks=False,extra_shoulders=()):
     safe=lambda b:b and not retarget._active_rotation_constraints(b) and not retarget._driver_controls_rotation(rig,b) and not (respect_locks and any(b.lock_rotation))
     names=[mapping.get(r,'') for r in ('hips','spine','chest')]
-    if allow_shoulders:names+=['c_shoulder.l','c_shoulder.r']
+    if allow_shoulders:names+=['c_shoulder.l','c_shoulder.r']+list(extra_shoulders)
     bones=[]
     for name in names:
         b=rig.pose.bones.get(name)

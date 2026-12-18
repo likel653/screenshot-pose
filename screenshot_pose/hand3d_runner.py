@@ -185,15 +185,17 @@ class Runner:
             if detection:boxes[i]=detection['box']
         if boxes.ndim != 2 or boxes.shape[1:] != (4,) or not 1 <= len(boxes) <= 2 or right.shape != (len(boxes),):
             raise ValueError('手部裁剪参数无效')
-        crop_count=3 if precision else 1
+        expansions=[2.,1.6,2.4]
+        if precision and request.get('deep_review'):expansions.extend([1.8,2.2])
+        crop_count=len(expansions) if precision else 1
         if precision:
-            # Independent predictions at three real crop extents, not enlarged
+            # Independent predictions at multiple real crop extents, not enlarged
             # synthetic detail. The caller chooses using independent 2D evidence.
-            boxes=np.repeat(boxes,3,axis=0);right=np.repeat(right,3)
+            boxes=np.repeat(boxes,crop_count,axis=0);right=np.repeat(right,crop_count)
             centers=(boxes[:,:2]+boxes[:,2:])/2
-            half=(boxes[:,2:]-boxes[:,:2])/2*np.tile([1.,.8,1.2],len(boxes)//3)[:,None]
+            half=(boxes[:,2:]-boxes[:,:2])/2*np.tile(np.asarray(expansions)/2,len(boxes)//crop_count)[:,None]
             boxes=np.column_stack((centers-half,centers+half))
-            localized=[item for item in localized for _ in range(3)]
+            localized=[item for item in localized for _ in range(crop_count)]
         dataset = self.dataset(self.cfg, image, boxes, right, rescale_factor=2.)
         loader = torch.utils.data.DataLoader(dataset, batch_size=1, num_workers=0)
         hands = []
@@ -236,10 +238,10 @@ class Runner:
                                       wrist_region_gap_px=localization['wrist_region_gap_px']/float(np.mean(scale)))
                 result=dict(joints_cv=joints.tolist(), landmarks_px=(xy/scale).tolist(), device='cuda',localization=localization)
                 if precision:result.update(rest_joints_cv=rest_joints[i].tolist(),joint_rotations_cv=global_rot[i].tolist(),input_sampling=sampling,
-                                          crop_expansion=[2.,1.6,2.4][(batch_index+i)%crop_count])
+                                          crop_expansion=expansions[(batch_index+i)%crop_count])
                 hands.append(result)
         if precision:
-            hands=[dict(hands[i],crop_candidates=hands[i+1:i+3]) for i in range(0,len(hands),3)]
+            hands=[dict(hands[i],crop_candidates=hands[i+1:i+crop_count]) for i in range(0,len(hands),crop_count)]
         return hands
 
 

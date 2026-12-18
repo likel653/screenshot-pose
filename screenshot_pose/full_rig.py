@@ -72,7 +72,7 @@ def apply(rig,mapping,settings,data,*,roles_to_apply=None):
  initial={n:rig.pose.bones[n].matrix.to_quaternion() for n in targets}
  ordered=sorted(targets,key=lambda n:len(rig.pose.bones[n].parent_recursive))
  for n in ordered:targets[n]=initial[n].slerp(targets[n],settings.strength)
- retarget.absolute_targets(rig,targets,batch=getattr(settings,'video_batch_updates',False))
+ retarget.screenshot_targets(rig,targets,settings)
  for n in ordered:
   err=rig.pose.bones[n].matrix.to_quaternion().rotation_difference(targets[n]).angle
   err=min(err,abs(2*math.pi-err));report['errors_deg'][n]=math.degrees(err)

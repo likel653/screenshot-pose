@@ -12,9 +12,10 @@ def wrap(layout,context,text,icon='NONE'):
  width=max(10,int((region_width-55)/14))
  for i,line in enumerate(textwrap.wrap(text.rstrip('。'),width=width,break_long_words=True,break_on_hyphens=False) or ['']):
   layout.label(text=line,icon=icon if i==0 else 'NONE')
-def column(layout):
+def column(layout,allow_gesture=False):
  c=layout.column(align=False);c.use_property_split=False;c.use_property_decorate=False
- c.enabled=addon()._JOB is None and not addon().video_review.active() and not bool(bpy.context.scene.screenshot_pose.candidate_state)
+ a=addon();s=bpy.context.scene.screenshot_pose
+ c.enabled=a._JOB is None and not a.video_review.active() and (not s.candidate_state or (allow_gesture and a.gesture_library.active(s)))
  return c
 def ready(s):
  a=addon();root=a.runtime_dir()
@@ -43,26 +44,118 @@ def hand_choices(c,s):
   wrap(c,bpy.context,'当前手指：'+str(selection.get('finger_source')))
  wrap(c,bpy.context,'拆分选择会保留另一部分，并对齐掌内形状。不会覆盖人工校正，也不会自动应用角色。')
 
+def draw_render_audit(layout,context,s,info):
+ wrap(layout,context,'上次轮廓优化 · '+info['state']+' · '+info['note'])
+ if not info.get('verified'):return
+ layout.prop(s,'show_render_audit',icon='TRIA_DOWN' if s.show_render_audit else 'TRIA_RIGHT',emboss=False)
+ if not s.show_render_audit:return
+ box=layout.box()
+ old=info['initial'];new=info['verified']
+ box.label(text='局部轮廓交并比  ·  优化前 → 后')
+ labels={'ARM_L':'左臂','ARM_R':'右臂','LEG_L':'左腿','LEG_R':'右腿','HAND_L':'左手','HAND_R':'右手'}
+ for k,v in new['parts'].items():
+  row=box.row(align=True)
+  row.label(text=labels.get(k,k))
+  row.label(text=f"{old['parts'][k]:.1%} → {v:.1%}")
+ if not new['depth']:wrap(box,context,'没有可靠的前后关系证据，未参与评分。')
+ else:
+  total=len(new['depth'])
+  passed=sum(x>0 for x in new['depth'])
+  wrap(box,context,f'前后顺序与预测一致 {passed}/{total}')
+ for side,v in new['palms'].items():
+  box.label(text=('左' if side=='L' else '右')+f'掌相对目标偏差  {v:.2f}°')
+ if not new['palms']:wrap(box,context,'无有效掌向目标，未参与评分。')
+ reasons={'depth':'遮挡顺序','joints':'关节误差','geometry':'三维姿势','region':'局部轮廓','palm':'掌向'}
+ if info['rejected']:
+  wrap(box,context,'已排除 · '+'、'.join(f'{reasons.get(k,k)} {v}' for k,v in info['rejected'].items()))
+ wrap(box,context,'局部指标统计原图对应区域内的可见轮廓，重叠时可能包含其他部位。')
+
+
+def draw_performance(layout,context,s,records):
+ from .pose_timing import duration
+ layout.prop(s,'batch_screenshot')
+ layout.prop(s,'preview_reuse')
+ eligible=[r for r in records if r.get('reuse','OFF')!='OFF' and r['mode']=='打帧' and not r['error']]
+ if eligible:
+  hits=sum(r['reuse']=='HIT' for r in eligible)
+  layout.label(text=f'近期打帧复用率  {hits}/{len(eligible)}  ·  {hits/len(eligible):.0%}')
+ if not records:
+  box=layout.box()
+  box.label(text='还没有应用记录',icon='TIME')
+  wrap(box,context,'在生成页预览姿势或确认打帧后，这里会列出各阶段耗时和采用结果。')
+  box.prop_enum(s,'ui_section','GENERATE',text='返回生成页')
+  return
+ run=records[0];total=run['total_ms']
+ summary=layout.box()
+ summary.label(text=f"{run['mode']}  ·  {duration(total)}",icon='ERROR' if run['error'] else 'TIME')
+ wrap(summary,context,f"{run['time']}  ·  {run['target']}  ·  第 {run['frame']} 帧")
+ if run['image']:wrap(summary,context,run['image'])
+ if run['error']:wrap(summary,context,run['error'],'ERROR')
+ row=summary.row(align=True)
+ row.operator('screenshot_pose.perf_open',text='独立查看',icon='WINDOW')
+ row.operator('screenshot_pose.perf_copy',text='复制报告',icon='COPYDOWN')
+ if len(records)>1:
+  summary.prop(s,'perf_history',toggle=True)
+  if s.perf_history:
+   for item in records:
+    summary.label(text=f"{item['time']}  {item['mode']}  {duration(item['total_ms'])}",icon='ERROR' if item['error'] else 'TIME')
+ c=layout.column(align=True)
+ c.label(text='阶段耗时  ·  从高到低',icon='SORTTIME')
+ for r in run['rows']:
+  if not r['calls']:continue
+  box=c.box()
+  pct=r['ms']/max(total,.0001)
+  line=box.row(align=True)
+  line.label(text=r['label'])
+  line.label(text=duration(r['ms']))
+  if hasattr(box,'progress'):
+   box.progress(factor=min(1.,pct),type='BAR',text=f"{r['state']}    {pct:.1%}    {r['calls']} 次")
+  else:box.label(text=f"{r['state']}    {pct:.1%}    {r['calls']} 次")
+  if r['note']:wrap(box,context,r['note'])
+  if r['key']=='scene':
+   for item in run.get('scene_sources',[]):
+    box.label(text=f"{item['label']}  ·  {item['calls']} 次  ·  {duration(item['ms'])}")
+ skipped=[r for r in run['rows'] if not r['calls']]
+ if skipped:
+  box=layout.box()
+  box.prop(s,'perf_details',text=f'未运行  ·  {len(skipped)} 项',toggle=True)
+  if s.perf_details:
+   for r in skipped:wrap(box,context,r['label']+' · '+r['note'])
+ wrap(layout,context,'只统计姿势应用。场景显式更新已单列，不含图片识别、撤销栈和视口绘制。','INFO')
+
+
 class SP_PT_main(Panel):
  bl_label='截图转姿势'
  bl_idname='SP_PT_main';bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Screenshot Pose'
  def draw(self,context):
   a=addon();s=context.scene.screenshot_pose;l=self.layout;l.use_property_decorate=False
-  busy=a._JOB is not None;has_pose=exists(s.json_path);is_ready=ready(s)
+  busy=a._JOB is not None;has_pose=exists(s.json_path);is_ready=ready(s) if s.ui_section=='GENERATE' else False
   box=l.box();box.label(text='目标角色',icon='ARMATURE_DATA')
   c=column(box);c.prop(s,'target',text='')
   if s.target:
+   if s.ui_section in ('GENERATE','ADVANCED'):
+    row=c.row(align=True)
+    for choice in ('LEGACY','ANIME','REALISTIC'):row.prop_enum(s.target,'sp_target_profile',choice)
+   if s.ui_section in ('GENERATE','ADVANCED') and s.target.sp_target_profile!='LEGACY':
+    wrap(c,context,'截图完整骨架自动适配 · '+('按实际骨长匹配肢体方向' if s.target.sp_target_profile=='ANIME' else '优先保留三维姿势'))
    mapped=sum(bool(r.bone) and r.enabled for r in s.mapping)
    box.label(text=f'已匹配 {mapped} / {len(a.retarget.ROLE_KEYS)} 个部位',icon='CHECKMARK' if mapped==len(a.retarget.ROLE_KEYS) else 'INFO')
   tabs=l.column(align=True)
-  for sections in (('GENERATE','CORRECT','ADVANCED'),('LIBRARY','VIDEO')):
+  for sections in (('GENERATE','CORRECT','ADVANCED'),('LIBRARY','VIDEO','PERF')):
    row=tabs.row(align=True)
    for section in sections:row.prop_enum(s,'ui_section',section)
+  from .pose_timing import history,duration
+  records=history(s)
+  if s.ui_section=='PERF':
+   if busy:l.operator('screenshot_pose.cancel',text='取消当前任务',icon='CANCEL')
+   draw_performance(l,context,s,records)
+   return
   status=l.box()
   wrap(status,context,s.status or '选择角色后，框选截图或载入参考图。','TIME' if busy else 'ERROR' if s.status.startswith('失败') else 'INFO')
   if busy:status.operator('screenshot_pose.cancel',text='取消当前任务',icon='CANCEL')
   if s.candidate_state:
-   if a.direct_tools.active(s):status.operator('screenshot_pose.direct_action',text='取消局部拖动并恢复',icon='LOOP_BACK').action='CANCEL'
+   if a.gesture_library.active(s):status.operator('screenshot_pose.gesture_preview',text='取消手势预览',icon='LOOP_BACK').action='CANCEL'
+   elif a.direct_tools.active(s):status.operator('screenshot_pose.direct_action',text='取消局部拖动并恢复',icon='LOOP_BACK').action='CANCEL'
    elif a.hand_preview.active(s):status.operator('screenshot_pose.palm_preview',text='取消掌向预览并恢复',icon='LOOP_BACK').action='CANCEL'
    elif json.loads(s.candidate_state).get('kind')=='FOOT_DIRECTION':status.operator('screenshot_pose.foot_preview',text='取消脚向预览并恢复',icon='LOOP_BACK').action='CANCEL'
    elif json.loads(s.candidate_state).get('kind')=='BEFORE_AFTER':status.operator('screenshot_pose.pose_compare',text='返回当前姿势',icon='LOOP_BACK')
@@ -74,19 +167,57 @@ class SP_PT_main(Panel):
     row=c.row();row.enabled=bool(s.target and has_pose and a.preview.root_for(s));row.operator('screenshot_pose.apply_local',text='仅更新'+a.review_tools.review_data.LABELS[s.ui_part],icon='CHECKMARK').scope=s.ui_part
    row=c.row(align=True);row.enabled=bool(s.target and has_pose);row.operator('screenshot_pose.show_result',text='详细结果',icon='INFO');row.operator('screenshot_pose.transfer_diagnosis',text='骨架传递诊断',icon='VIEWZOOM')
   if s.ui_section!='GENERATE':return
+  if records:
+   recent=records[0]
+   row=l.row(align=True)
+   title='上次'+recent['mode']+'  '+duration(recent['total_ms'])+'  ·  '+('失败' if recent['error'] else recent['rows'][0]['label'])
+   row.prop_enum(s,'ui_section','PERF',text=title,icon='TIME')
   box=l.box();box.label(text='01  获取参考图',icon='IMAGE_DATA');c=column(box)
   c.prop(s,'backend',text='模型')
+  row=c.row(align=True)
+  row.prop_enum(s,'screenshot_quality_mode','STANDARD');row.prop_enum(s,'screenshot_quality_mode','ULTRA');row.prop_enum(s,'screenshot_quality_mode','DEEP')
   c.prop(s,'screenshot_hands')
+  if s.screenshot_quality_mode in ('ULTRA','DEEP'):
+   deep=s.screenshot_quality_mode=='DEEP'
+   if s.backend=='SAM3D':
+    wrap(c,context,'身体 9 次推理 · 偏移框、镜像与肘膝深度搜索' if deep else '身体 5 次推理 · 镜像复核与肘膝深度搜索')
+    c.prop(s,'limb_mix_enabled')
+    if s.limb_mix_enabled and not (s.full_source_rotation and s.preserve_source_pose):
+     wrap(c,context,'四肢择优需要完整源骨架和源姿势保护。','INFO')
+   elif s.backend=='RTMW3D':wrap(c,context,'身体 4 次推理 · 多框与肘膝深度搜索')
+   else:wrap(c,context,'当前身体模型单次识别。选 SAM 三维可开启多框复核。','INFO')
+   if s.backend in ('SAM3D','RTMW3D'):wrap(c,context,'单人轮廓与相机拟合 · 遮挡处保留深度')
+   if s.screenshot_hands=='AUTO':
+    if deep:wrap(c,context,'实验性慢速复核 · 每只手最多比较 15 个候选')
+    wrap(c,context,'双手独立择优 · HaMeR / 增强版 / WiLoR')
+    wrap(c,context,'至少两套模型通过才自动采用。只有一套时可手动指定。')
+
   if s.screenshot_hands!='OFF':wrap(c,context,'身体识别后自动精修双手；未就绪或失败时保留已有观测，不自动下载。')
   if not is_ready:wrap(box,context,'当前模型尚未就绪，请到“设置 → 模型与环境”。','ERROR')
   row=c.row();row.enabled=is_ready;row.scale_y=1.5
   row.operator('screenshot_pose.clipboard',text='框选截图并识别',icon='RESTRICT_VIEW_OFF')
-  box.label(text='立即拖框 · 原亮度 · Esc 取消',icon='INFO')
+  row=c.row(align=True);row.label(text='或从本地打开',icon='FILE_FOLDER')
   c.prop(s,'image_path',text='图片')
   row=c.row();row.enabled=is_ready and exists(s.image_path)
   row.operator('screenshot_pose.detect',text='识别所选图片',icon='VIEWZOOM')
   if has_pose:
    data,_=a.review_tools.document(s);reference=data.get('image',{}).get('path','')
+   audit=data.get('precision_report',{})
+   if audit and isinstance(audit,dict) and isinstance(audit.get('body'),dict) and audit.get('body',{}).get('selected') and 'completed' in audit['body'] and isinstance(audit.get('hands'),dict):
+    c.prop(s,'generate_details',text='识别详情与手部候选',toggle=True)
+    if s.generate_details:
+     if exists(s.hand3d_comparison):c.operator('screenshot_pose.hand3d_comparison',text='查看手部候选叠图',icon='IMAGE_DATA')
+     body=audit['body'];label={'original':'原框','tight':'紧框','wide':'扩框','context':'环境框','shift_l':'左移','shift_r':'右移','shift_u':'上移','shift_d':'下移'}.get(body['selected'],body['selected'])
+     wrap(c,context,'本图 · 身体采用'+label+' · 成功推理 '+str(len(body['completed']))+' 次')
+     parts=body.get('depth_search',{}).get('consensus_parts',[])
+     if parts:wrap(c,context,'多框方向微调 · '+ '、'.join({'ARM_L':'左臂','ARM_R':'右臂','LEG_L':'左腿','LEG_R':'右腿'}.get(k,k) for k in parts))
+     if body.get('offset_fallback'):wrap(c,context,'肢体投影分歧过大，保留常规多框结果')
+     if body.get('failures'):wrap(c,context,'部分身体复核失败，已保留可用结果','ERROR')
+     for side,title in (('L','左手'),('R','右手')):
+      hand=audit['hands'].get(side)
+      if hand:
+       scale=(' · %.1f 倍框'%hand['expansion']) if hand.get('expansion') else ''
+       wrap(c,context,title+' · '+(hand['backend'] or '保留原观测')+scale+(' · 请复核' if hand['needs_review'] else ''))
    if reference and exists(reference):
     try:c.template_icon(icon_value=a.pose_library.icon(reference),scale=6.)
     except (OSError,ValueError,RuntimeError):pass
@@ -96,13 +227,27 @@ class SP_PT_main(Panel):
    row=c.row(align=True);row.operator('screenshot_pose.open_overlay',text='识别预览',icon='IMAGE_DATA');row.operator('screenshot_pose.edit_image',text='校正关节',icon='GREASEPENCIL')
   box=l.box();box.label(text='02  预览与应用',icon='POSE_HLT');c=column(box)
   c.prop(s,'strength',text='应用强度',slider=True)
+  c.prop(s,'preview_reuse')
+  c.prop(s,'render_refine')
+  last=a.pose_tools.last_result(s)
+  if last.get('reuse'):
+   wrap(c,context,'上次应用 · '+a.pose_timing.reuse_label(last['reuse']))
+  if s.render_refine and last.get('render_fit'):
+   draw_render_audit(c,context,s,last['render_fit'])
+  c.prop(s,'mesh_contact_mode')
+  if s.mesh_contact_mode!='OFF':
+   wrap(c,context,'仅检查可见的蒙皮网格。指定接触优先，结果请在预览中复核。')
+   last=a.pose_tools.last_result(s).get('mesh_contact',{})
+   if last.get('mode')==s.mesh_contact_mode:
+    for side,label in (('L','左手'),('R','右手')):
+     item=last['sides'][side]
+     wrap(c,context,'上次'+label+' · '+item['message']+(' · '+item['surface'] if 'surface' in item else ''))
   c.label(text=f'当前帧：{context.scene.frame_current}')
   if s.target and 'sp_animation_preview' in s.target:wrap(c,context,'临时姿势正在显示：原动画保留，换帧或恢复原姿势时退出预览。','INFO')
-  row=c.row();row.scale_y=1.6;row.enabled=bool(s.target and has_pose and a.preview.root_for(s))
+  row=c.row(align=True);row.scale_y=1.6;row.enabled=bool(s.target and has_pose and a.preview.root_for(s))
   row.operator('screenshot_pose.workflow_apply',text='预览姿势',icon='HIDE_OFF').action='PREVIEW'
-  row=c.row();row.scale_y=1.4;row.enabled=bool(s.target and has_pose and a.preview.root_for(s))
-  row.operator('screenshot_pose.workflow_apply',text='确认姿势并打帧',icon='KEY_HLT').action='KEYFRAME'
-  wrap(c,context,'预览不写关键帧；确认时生成独立动作，保留原动画。')
+  row.operator('screenshot_pose.workflow_apply',text='确认并打帧',icon='KEY_HLT').action='KEYFRAME'
+  if has_pose and s.target:wrap(c,context,'预览不打帧，确认后生成独立动作。')
   c.prop(s,'keyframe',text='局部修正 / 候选确认时打帧')
   if not s.target:box.label(text='先选择角色骨架',icon='INFO')
   elif not has_pose:box.label(text='识别图片或导入姿势后即可应用',icon='INFO')
@@ -110,6 +255,22 @@ class SP_PT_main(Panel):
   row=c.row(align=True);r=row.row();r.enabled=bool(s.target and s.target.get('screenshot_pose_backup'))
   r.operator('screenshot_pose.restore',text='恢复原姿势',icon='LOOP_BACK')
   r=row.row();r.enabled=bool(s.last_result or s.quality_warnings);r.operator('screenshot_pose.show_result',text='查看结果',icon='INFO')
+  last=a.pose_tools.last_result(s)
+  reach=last.get('reach') or last.get('contacts',{}).get('reach',{})
+  if reach.get('accepted'):
+   wrap(c,context,'上次应用 · '+('锁骨与上身协同补偿' if reach.get('stage')=='torso' else '锁骨补偿'))
+  hidden=last.get('hidden_arm',{})
+  for side,label in (('L','左'),('R','右')):
+   mode=hidden.get('applied',{}).get(side)
+   if mode:wrap(c,context,'上次应用 · '+label+'手推测在'+('背后' if mode=='BACK' else '肩颈后方')+'，请核对')
+   elif hidden.get('checks',{}).get(side,{}).get('reason')=='incompatible_elbow':
+    wrap(c,context,label+'肘朝向与遮挡提示不符，保留原姿势。')
+   elif side in hidden.get('review',[]):wrap(c,context,label+'腕定位冲突，保留原姿势。可在身体与原图贴合中指定遮挡位置。')
+  mix=last.get('limb_mix',{})
+  if mix.get('tested'):
+   parts={'ARM_L':'左臂','ARM_R':'右臂','LEG_L':'左腿','LEG_R':'右腿'}
+   chosen='、'.join(parts.get(k,k) for k in mix['changed']) if mix.get('accepted') else '保留原姿势'
+   wrap(c,context,'上次应用 · '+str(mix['tested'])+' 种组合 · '+chosen)
   row=c.row();row.enabled=bool(s.target and has_pose and s.last_result)
   row.operator('screenshot_pose.transfer_diagnosis',text='源姿势与角色诊断',icon='VIEWZOOM')
 
@@ -138,6 +299,8 @@ class SP_PT_issues(SPDetailPanel,Panel):
    box=c.box();box.label(text=issue['title'],icon='INFO' if issue['severity']=='INFO' else 'QUESTION')
    wrap(box,context,issue['message'])
    row=column(box);op=row.operator('screenshot_pose.review_focus',text='定位并修正',icon='FORWARD');op.part=issue['part'];op.fix=issue['fix']
+   if issue['part'].startswith('HAND_'):
+    op=row.operator('screenshot_pose.review_focus',text='替换手势');op.part=issue['part'];op.fix='GESTURE'
   if len(rows)>len(shown):wrap(c,context,f'另有 {len(rows)-len(shown)} 条提示；在“修正”中选择部位查看。')
   if not rows and info['rows']:wrap(c,context,'此部位未触发明确疑点，仍需目视复核。')
   wrap(c,context,'提示来自检测证据与传递检查，不是真实准确率。')
@@ -164,11 +327,107 @@ class SP_PT_library(SPDetailPanel,Panel):
   c.operator('screenshot_pose.library_action',text='打开本地库文件夹',icon='FILE_FOLDER').action='OPEN'
   wrap(c,context,'载入后使用当前目标骨架重新适配。场景接触需重设；Blender 内直接改骨骼不属于通用识别数据。')
 
+def draw_gestures(c,context,forced_side='SETTINGS'):
+  a=addon();s=context.scene.screenshot_pose;previewing=a.gesture_library.active(s)
+  if forced_side=='SETTINGS' and previewing:
+   forced_side=json.loads(s.candidate_state)['side']
+  if forced_side=='SETTINGS':
+   row=c.row(align=True);row.prop(s,'gesture_target',expand=True)
+  split=s.gesture_target=='SPLIT' or forced_side!='SETTINGS'
+  sides=('L','R') if forced_side=='SETTINGS' and s.gesture_target in ('SPLIT','BOTH') else (
+      s.gesture_target if forced_side=='SETTINGS' else forced_side,)
+  c.prop(s,'finger_surface')
+  if s.finger_surface:c.prop(s,'finger_surface_limit')
+  custom_sides=[]
+  if split:
+   ready=True;active=False
+   for side in sides:
+    label=a.gesture_pose.LABELS[side];side=side.lower()
+    box=c.box()
+    box.prop(s,'gesture_source_'+side,text=label)
+    box.prop(s,'gesture_strength_'+side,text='强度',slider=True)
+    strength=getattr(s,'gesture_strength_'+side)
+    active=active or strength>0
+    source=getattr(s,'gesture_source_'+side)
+    if source=='GRIP':box.prop(s,'gesture_diameter_'+side,text='握持直径')
+    if source=='CUSTOM':
+     custom_sides.append((side,label))
+     name=getattr(s,'gesture_entry_name_'+side)
+     wrap(box,context,name or '从下方列表指定收藏手势',icon='POSE_HLT' if name else 'INFO')
+     if strength>0 and not name:ready=False
+   ready=ready and active
+  else:
+   c.prop(s,'gesture_source')
+   c.prop(s,'gesture_strength',slider=True)
+   if s.gesture_source=='GRIP':
+    for side in sides:c.prop(s,'gesture_diameter_'+side.lower(),text=a.gesture_pose.LABELS[side]+'直径')
+   ready=s.gesture_strength>0 and (s.gesture_source!='CUSTOM' or bool(s.gesture_items))
+  if custom_sides or (not split and s.gesture_source=='CUSTOM'):
+   row=c.row(align=True);row.prop(s,'gesture_search',text='搜索')
+   row.operator('screenshot_pose.gesture_manage',text='',icon='FILE_REFRESH').action='REFRESH'
+   c.label(text=s.gesture_status)
+   c.template_list('UI_UL_list','sp_gestures_'+forced_side,s,'gesture_items',s,'gesture_index',rows=4)
+   if s.gesture_items:
+    if custom_sides:
+     row=c.row(align=True)
+     for side,label in custom_sides:
+      row.operator('screenshot_pose.gesture_manage',text='指定给'+label).action='ASSIGN_'+side.upper()
+    row=c.row(align=True)
+    row.operator('screenshot_pose.gesture_manage',text='改名').action='RENAME'
+    row.operator('screenshot_pose.gesture_manage',text='移入回收目录').action='TRASH'
+  if (not split and s.gesture_source=='GRIP') or any(
+      split and getattr(s,'gesture_source_'+side.lower())=='GRIP' for side in sides):
+   wrap(c,context,'直径 0 使用默认握持。输入道具直径可拟合圆柱表面。')
+  c.prop(s,'gesture_show_fingers')
+  if s.gesture_show_fingers:
+   box=c.box()
+   if len(sides)==2:box.prop(s,'gesture_finger_side',expand=True)
+   side=(s.gesture_finger_side if len(sides)==2 else sides[0]).lower()
+   box.prop(s,'gesture_finger')
+   index=a.finger_pose.FINGERS.index(s.gesture_finger)
+   box.prop(s,'gesture_curl_'+side,index=index,text='弯曲（°）',slider=True)
+   box.prop(s,'gesture_spread_'+side,index=index,text='指根张合（°）',slider=True)
+   if s.gesture_finger=='thumb':box.prop(s,'gesture_opposition_'+side,text='对掌（°）',slider=True)
+   op=box.operator('screenshot_pose.gesture_preview',text='清除此手微调',icon='LOOP_BACK')
+   op.action='RESET';op.side=side.upper()
+  c.prop(s,'gesture_keyframe')
+  row=c.row(align=True);row.scale_y=1.35
+  control=row.row();control.enabled=bool(s.target and ready)
+  if not previewing:
+   control.operator('screenshot_pose.gesture_preview',text='实时预览',icon='HIDE_OFF').side=forced_side
+  label='确认并打帧' if previewing and s.gesture_keyframe else '确认手势' if previewing else '套用手势'
+  control.operator('screenshot_pose.gesture_apply',text=label,icon='KEY_HLT' if s.gesture_keyframe else 'CHECKMARK').side=forced_side
+  if previewing:row.operator('screenshot_pose.gesture_preview',text='取消',icon='LOOP_BACK').action='CANCEL'
+  row=c.row(align=True)
+  save=row.row();save.enabled=bool(s.target)
+  op=save.operator('screenshot_pose.gesture_save',text='收藏预览手势' if previewing else '保存当前手势',icon='ADD')
+  op.side='BOTH' if len(sides)==2 else sides[0]
+  if forced_side=='SETTINGS':row.operator('screenshot_pose.gesture_manage',text='',icon='FILE_FOLDER').action='OPEN'
+
+
+class SP_PT_gestures(SPDetailPanel,Panel):
+ bl_label='本地手势库';bl_idname='SP_PT_gestures';bl_options=set()
+ def draw(self,context):
+  draw_gestures(column(self.layout,allow_gesture=True),context)
+
+
 class SP_PT_video(SPDetailPanel,Panel):
  bl_label='视频转动画';bl_idname='SP_PT_video'
  def draw(self,context):
   a=addon();s=context.scene.screenshot_pose;c=column(self.layout)
-  c.prop(s,'video_input',expand=True);c.prop(s,'video_backend',text='模式')
+  c.prop(s,'video_input',expand=True)
+  if s.video_input=='FLOWHMR':
+   c.prop(s,'video_start_frame')
+   c.prop(s,'video_set_range')
+   c.prop(s,'flowhmr_skip_reference')
+   c.prop(s,'flowhmr_root_motion')
+   row=c.row();row.enabled=bool(s.target and not a._JOB)
+   row.operator('screenshot_pose.flowhmr_motion',icon='IMPORT')
+   row=c.row();row.enabled=bool(s.target and 'sp_video_restore' in s.target and not a._JOB)
+   row.operator('screenshot_pose.video_restore',icon='LOOP_BACK')
+   wrap(c,context,'在 FlowHMR 导出单人「FlowHMR FBX」，再选择文件。需要启用 BlendCap。')
+   return
+  c.prop(s,'video_backend',text='模式')
   c.prop(s,'hand3d_video_backend')
   if s.hand3d_video_backend!='LOCAL':wrap(c,context,'需要先在头部 / 手掌面板准备对应三维手部模型。按采样帧推理，失败帧会在报告中标出。')
   if s.video_backend=='SAM3D':c.prop(s,'video_continuous')
@@ -360,6 +619,22 @@ class SP_PT_hand_models(SPDetailPanel,Panel):
  bl_label='手部模型与结果选择';bl_idname='SP_PT_hand_models'
  def draw(self,context):
   s=context.scene.screenshot_pose;c=column(self.layout)
+  c.prop(s,'finger_surface')
+  if s.finger_surface:
+   c.prop(s,'finger_surface_limit')
+   last=addon().pose_tools.last_result(s)
+   for side,audit in {**last.get('finger_surface',{}),**last.get('fingers',{}).get('finger_surface',{})}.items():
+    label='左手' if side=='L' else '右手'
+    if 'after' in audit:wrap(c,context,f"{label} · {audit['mesh']} 相交面片对 {audit['before']['crossings']} → {audit['after']['crossings']}")
+    else:wrap(c,context,label+' · '+audit.get('skipped','未检查'))
+  c.prop(s,'hand_anatomy')
+  if s.hand_anatomy:
+   last=addon().pose_tools.last_result(s).get('fingers',{})
+   for side,label in (('L','左'),('R','右')):
+    audit=last.get('hands',{}).get(side,{}).get('anatomy')
+    if audit:
+     wrap(c,context,label+'手 · '+str(audit['models'])+' 个模型候选 · 采用 '+str(len(audit['accepted']))+' 指')
+   if last.get('anatomy_error'):wrap(c,context,'解剖优化不可用，沿用原结果。'+last['anatomy_error'],'INFO')
   box=c.box();box.label(text='独立三维手部重建',icon='HAND');box.prop(s,'hand3d_backend')
   if s.hand3d_backend!='LOCAL':
    box.prop(s,'hand3d_precision');box.prop(s,'hand_native_roll')
@@ -418,6 +693,7 @@ class SP_PT_feet(SPDetailPanel,Panel):
      box.prop(s,'knee_target_'+side,text='膝盖朝向（可选）')
      row=box.row(align=True);row.operator('screenshot_pose.contact_target',text='创建支撑目标').endpoint='FOOT_'+side.upper()
      row.operator('screenshot_pose.contact_apply',text='更新此脚').scope='FOOT_'+side.upper()
+   c.prop(s,'shoulder_reach')
    c.prop(s,'support_move_pelvis')
    if s.support_move_pelvis:c.prop(s,'support_pelvis_limit')
    c.operator('screenshot_pose.contact_apply',text='更新全部接触').scope='ALL'
@@ -436,6 +712,14 @@ class SP_PT_fit(SPDetailPanel,Panel):
  def draw(self,context):
   s=context.scene.screenshot_pose;c=column(self.layout)
   c.prop(s,'fit_projection',text='贴合原图并匹配相机');c.prop(s,'full_source_rotation',text='保留完整源骨架旋转')
+  c.prop(s,'shoulder_reach')
+  if s.shoulder_reach:
+   c.prop(s,'shoulder_reach_limit')
+   wrap(c,context,'极致 SAM 全身应用或更新全部掌心接触时，手臂伸展不足才尝试补偿。')
+  c.prop(s,'hidden_arm_l')
+  c.prop(s,'hidden_arm_r')
+  if s.hidden_arm_l in ('BACK','NECK') or s.hidden_arm_r in ('BACK','NECK'):
+   wrap(c,context,'遮挡提示会沿用到下一张图。切换姿势后请改回自动复核。','INFO')
   c.prop(s,'preserve_source_pose')
   if s.preserve_source_pose:wrap(c,context,'完整骨架优先保留源深度与躯干。全身协调用于指定的支撑目标；手动关节点或关闭保护时沿用自由拟合。')
   c.prop(s,'fit_torso')
@@ -609,10 +893,17 @@ class SP_PT_hand_edit(SPDetailPanel,Panel):
  def draw(self,context):
   a=addon();s=context.scene.screenshot_pose;c=self.layout.column();c.enabled=a._JOB is None
   active=a.hand_preview.active(s)
+  if a.gesture_library.active(s):
+   side=json.loads(s.candidate_state)['side']
+   if side in ('L','R'):draw_gestures(column(c,allow_gesture=True),context,side)
+   else:wrap(c,context,'请在本地手势库确认或取消预览。')
+   return
   if s.candidate_state and not active:
    wrap(c,context,'请先结束全身姿势候选预览。');return
   edit=c.column();edit.enabled=not active
   edit.prop(s,'hand_edit_side',text='对应手')
+  edit.prop(s,'gesture_quick_open',text='替换'+a.gesture_pose.LABELS[s.hand_edit_side]+'手势',toggle=True)
+  if s.gesture_quick_open:draw_gestures(edit.box(),context,s.hand_edit_side)
   row=edit.row();row.enabled=exists(s.json_path)
   row.operator('screenshot_pose.hand_editor',text='放大校正手部 21 点',icon='GREASEPENCIL')
   row=edit.row();row.enabled=exists(s.json_path) and a.hand_preview.can_undo(s);row.operator('screenshot_pose.hand_edit_undo',text='撤回上次此手校正数据',icon='LOOP_BACK')
@@ -633,6 +924,7 @@ class SP_PT_hand_choice(SPDetailPanel,Panel):
 _SECTIONS={
  'SP_PT_issues':('GENERATE','CORRECT'),
  'SP_PT_library':('LIBRARY',),
+ 'SP_PT_gestures':('LIBRARY',),
  **{name:('VIDEO',) for name in ('SP_PT_video','SP_PT_video_review','SP_PT_video_contacts')},
  **{name:('ADVANCED',) for name in ('SP_PT_character','SP_PT_mapping','SP_PT_advanced','SP_PT_models','SP_PT_tools','SP_PT_hand_models')},
 }
@@ -640,4 +932,4 @@ _PART_FILTER={'SP_PT_orientation':('HEAD','HAND_L','HAND_R','ARM_L','ARM_R'),'SP
  'SP_PT_feet':('LEG_L','LEG_R'),'SP_PT_fit':('BODY',),'SP_PT_candidates':('BODY',),'SP_PT_multiview':('BODY',),
  'SP_PT_direct':('BODY','ARM_L','ARM_R','LEG_L','LEG_R'),'SP_PT_local':('HEAD','HAND_L','HAND_R','ARM_L','ARM_R','LEG_L','LEG_R'),
  'SP_PT_hand_choice':('HAND_L','HAND_R','ARM_L','ARM_R')}
-PANELS=(SP_PT_main,SP_PT_issues,SP_PT_video,SP_PT_video_review,SP_PT_video_contacts,SP_PT_library,SP_PT_direct,SP_PT_local,SP_PT_character,SP_PT_candidates,SP_PT_multiview,SP_PT_orientation,SP_PT_hand_edit,SP_PT_hand_choice,SP_PT_feet,SP_PT_fit,SP_PT_tools,SP_PT_mapping,SP_PT_advanced,SP_PT_models,SP_PT_hand_models)
+PANELS=(SP_PT_main,SP_PT_issues,SP_PT_video,SP_PT_video_review,SP_PT_video_contacts,SP_PT_gestures,SP_PT_library,SP_PT_direct,SP_PT_local,SP_PT_character,SP_PT_candidates,SP_PT_multiview,SP_PT_orientation,SP_PT_hand_edit,SP_PT_hand_choice,SP_PT_feet,SP_PT_fit,SP_PT_tools,SP_PT_mapping,SP_PT_advanced,SP_PT_models,SP_PT_hand_models)

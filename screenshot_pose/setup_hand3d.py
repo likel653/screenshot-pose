@@ -125,6 +125,15 @@ def prepare(root, runtime, mano='', skip_env=False):
         subprocess.run([str(python), '-m', 'pip', 'install', 'wheel'], check=True)
         subprocess.run([str(python), '-m', 'pip', 'install', '--no-build-isolation', '-r',
                         str(Path(__file__).with_name('requirements_hand3d.txt'))], check=True)
+        # Optional research backend. A network or dependency failure must not
+        # disable the original hand reconstruction environment.
+        try:
+            subprocess.run([str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation',
+                            'deprecation==2.1.0',
+                            'git+https://github.com/lixiny/manotorch.git@a2a70c591f91551078b7bb2af9b5d9f275b626e0'],
+                           check=True,timeout=180)
+        except (OSError,subprocess.SubprocessError) as exc:
+            print('ManoTorch optional setup skipped:',exc,file=sys.stderr)
         if Path(sys.executable).resolve() != python.resolve():
             command = [str(python), str(Path(__file__).resolve()), '--root', str(root),
                        '--runtime', str(runtime), '--skip-env']

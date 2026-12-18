@@ -90,14 +90,18 @@ def apply_local(context,s,*,scope=None,fingers=None,update_palm=True,data_overri
    detail=a.orientation.apply(rig,detail_map,proxy,data,fit)
    for key in ('touched','properties','warnings','dependent_bones'):report[key].extend(detail.get(key,[]))
    if side and ((s.finger_joints and s.auto_finger_curl) or a.hand_presets.manual_fingers(data,side)):
-    fingers=a.finger_pose.apply(rig,mapping,proxy,data,a.orientation.calibration(rig,mapping,s))
-    for key in ('touched','properties','warnings','dependent_bones'):report[key].extend(fingers.get(key,[]))
+    solved_fingers=a.finger_pose.apply(rig,mapping,proxy,data,a.orientation.calibration(rig,mapping,s))
+    for key in ('touched','properties','warnings','dependent_bones'):report[key].extend(solved_fingers.get(key,[]))
+    if 'finger_surface' in solved_fingers:report['finger_surface']=solved_fingers['finger_surface']
    if side:
     preset=a.hand_presets.selected(s,data,side)
     if preset!='NONE':
      exclude=a.hand_presets.manual_fingers(data,side)|(set(a.finger_pose.FINGERS)-set(fingers) if fingers is not None else set())
      hand=a.hand_presets.apply(rig,side,preset,s.strength,s.hand_spread,getattr(s,'hand_grip_'+side.lower(),.75),exclude)
      for key in ('touched','properties','warnings','dependent_bones'):report[key].extend(hand.get(key,[]))
+     if preset!='GRIP' and not exclude:
+      from . import finger_surface
+      finger_surface.automatic(context,rig,mapping,proxy,data,report,side)
   else:
    foot=a.foot_pose.apply(rig,mapping,s,data,fit,sides=(side,)) if s.foot_pose else {}
    for key in ('touched','warnings'):report[key].extend(foot.get(key,[]))
@@ -163,7 +167,9 @@ def state(s):return json.loads(s.candidate_state) if s.candidate_state else None
 def cancel(s,quiet=False):
  session=state(s)
  if not session:return
- a=addon();rig=bpy.data.objects.get(session['target'])
+ a=addon()
+ if session.get('kind')=='GESTURE':return a.gesture_library.cancel_preview(s,quiet)
+ rig=bpy.data.objects.get(session['target'])
  for scene in bpy.data.scenes:
   if hasattr(scene,'screenshot_pose') and scene.screenshot_pose==s and scene.frame_current!=session['frame']:scene.frame_set(session['frame'])
  if rig:
@@ -185,6 +191,7 @@ def validate_session(s,session):
  if s.target.name!=session['target'] or bpy.context.scene.frame_current!=session['frame']:raise ValueError('角色或帧已改变，请取消预览后重新开始')
  if signature(s)!=session['signature']:raise ValueError('姿势数据已改变，请取消预览并重新准备候选')
 def run_candidate(context,s,session,index,keyframe):
+ if session.get('kind')=='GESTURE':raise ValueError('请在手势库中确认或取消手势预览')
  if session.get('kind')=='DIRECT_EDIT':raise ValueError('请先确认或取消局部拖动')
  if session.get('kind')=='BEFORE_AFTER':raise ValueError('请先返回当前姿势，结束前后对比')
  if session.get('kind')=='HAND_PALM':raise ValueError('请在掌向预览中确认或取消')
