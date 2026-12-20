@@ -6,7 +6,7 @@ import zipfile
 
 ROOT=Path(__file__).resolve().parent
 PACKAGE=ROOT/'screenshot_pose'
-OUTPUT=ROOT/'ScreenshotPose_v0.60.0.zip'
+OUTPUT=ROOT/'ScreenshotPose_v0.60.1.zip'
 allowed={'.py','.txt','.json'}
 files=[p for p in PACKAGE.iterdir() if p.is_file() and p.suffix in allowed
        and p.name not in {'local_runtime.json', 'local_runtime.example.json'}]

@@ -1,6 +1,6 @@
 bl_info = {
     'name': 'Screenshot Pose · 截图转姿势', 'author': 'Screenshot Pose contributors',
-    'version': (0, 60, 0), 'blender': (4, 2, 0),
+    'version': (0, 60, 1), 'blender': (4, 2, 0),
     'location': '3D View > Sidebar > Screenshot Pose',
     'description': 'Local image pose estimation, editable landmarks and character retargeting',
     'category': 'Animation',

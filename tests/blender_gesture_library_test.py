@@ -15,7 +15,7 @@ import screenshot_pose as addon
 from screenshot_pose import finger_pose, gesture_library, gesture_pose
 
 
-def make_rig(name, size, transform, roll):
+def make_rig(name, size, transform, roll, *, layered=False):
     armature = bpy.data.armatures.new(name)
     rig = bpy.data.objects.new(name, armature)
     bpy.context.collection.objects.link(rig)
@@ -38,7 +38,11 @@ def make_rig(name, size, transform, roll):
             parent = wrist
             for n in (1, 2, 3):
                 y = .65 + n * .33
-                parent = edit(f'{finger}.{n:02d}.{side}', (x, y, 2), (x, y + .33, 2), parent)
+                name = f'{finger}.{n:02d}.{side}'
+                if layered:
+                    parent = edit(f'c_{finger}{n}_rot.{side.lower()}', (x, y, 2), (x, y + .33, 2), parent)
+                    name = f'c_{finger}{n}.{side.lower()}'
+                parent = edit(name, (x, y, 2), (x, y + .33, 2), parent)
     bpy.ops.object.mode_set(mode='OBJECT')
     return rig
 
@@ -256,6 +260,25 @@ with TemporaryDirectory() as directory:
     width = (chains['index'][0].head - chains['pinky'][0].head).length
     assert (chains['thumb'][-1].tail - chains['index'][-1].tail).length < width * .20
     assert set(before_action_names) < set(bpy.data.actions.keys())
+
+# ARP-style overlapping helpers with animation left on BOTH layers.
+layered = make_rig('Layered', 1., Quaternion(), 0., layered=True)
+for side in ('L','R'):
+    for finger in finger_pose.FINGERS:
+        for i in (1,2,3):
+            fk = layered.pose.bones[f'c_{finger}{i}.{side.lower()}']
+            fk.parent.lock_rotation = (True,True,True)
+            fk.parent.rotation_quaternion = Quaternion((1,0,0),.42)
+            fk.rotation_mode = 'XYZ'
+            fk.rotation_euler.z = -.35
+            assert finger_pose.control(layered,finger,i,side)==fk
+    addon.retarget._update(layered)
+    hand = gesture_pose.hand_chain(layered,{'hand.'+side:'hand.'+side},settings,side,write=True)
+    gesture_pose.apply(layered,hand,side,1.,preset='OPEN')
+    for bones in hand[2].values():
+        for fk in bones:
+            assert abs(fk.matrix.to_quaternion().w)>.99999
+            assert abs(fk.parent.rotation_quaternion.angle-.42)<1e-5
 
 addon.unregister()
 print('GESTURE_LIBRARY_PASS')

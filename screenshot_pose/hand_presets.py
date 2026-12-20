@@ -45,9 +45,16 @@ def apply(rig,side,preset='V',strength=1.,spread=.16,grip=.75,exclude_fingers=()
         if finger not in active:continue
         for segment in (1,2,3):
             control=finger_pose.control(rig,finger,segment,side)
-            if finger_pose.writable(control,rig,finger,side):
-                current=control.matrix_basis.to_quaternion()
-                retarget._set_rotation(control,current.slerp(Quaternion((1,0,0,0)),strength));touched.append(control.name)
+            if not finger_pose.writable(control,rig,finger,side):continue
+            # bend_all adds to both the legacy helper and the visible FK
+            # channel. Include any residual helper rotation in undo/keying.
+            layers=[control]
+            helper=rig.pose.bones.get(f'c_{finger}{segment}_rot'+suffix)
+            if helper and control.parent==helper and finger_pose.writable(helper,rig,finger,side):
+                layers.append(helper)
+            for layer in layers:
+                current=layer.matrix_basis.to_quaternion()
+                retarget._set_rotation(layer,current.slerp(Quaternion((1,0,0,0)),strength));touched.append(layer.name)
     for finger,bone in bases.items():
         if finger not in active:continue
         if 'ik_fk_switch' in bone:
@@ -60,7 +67,7 @@ def apply(rig,side,preset='V',strength=1.,spread=.16,grip=.75,exclude_fingers=()
     retarget._update(rig)
     for finger in ('index','middle') if preset=='V' else ():
         if finger not in active:continue
-        control=rig.pose.bones.get('c_'+finger+'1_rot'+suffix)
+        control=finger_pose.control(rig,finger,1,side)
         if not finger_pose.writable(control,rig,finger,side):continue
         # Presets are absolute in local channels, so repeated application is stable.
         retarget._set_rotation(control,Quaternion((1,0,0,0)))

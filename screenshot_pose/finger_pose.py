@@ -11,11 +11,39 @@ def control(rig,finger,segment,side):
  s=side.lower();long='Left' if side=='L' else 'Right'
  names=[f'FK-Finger_{finger.title()}{segment}.{side}',f'c_{finger}{segment}_rot.{s}',f'{finger}.{segment:02d}.{side}',
         f'f_{finger}.{segment:02d}.{side}',f'mixamorig:{long}Hand{finger.title()}{segment}',f'{long}Hand{finger.title()}{segment}']
- return next((rig.pose.bones[n] for n in names if n in rig.pose.bones),None)
+ bones=rig.pose.bones
+ chosen=next((bones[n] for n in names if n in bones),None)
+ # ARP can store animation on both the hidden _rot parent and its FK
+ # child. Solve the final rotation on the child so the existing parent
+ # transform is included exactly once, also when capturing a gesture.
+ if chosen and chosen.name==names[1]:
+  fk=bones.get(f'c_{finger}{segment}.{s}')
+  if fk and fk.parent==chosen and not any(fk.lock_rotation) and all(chosen.lock_rotation):
+   return fk
+ return chosen
+
+def _fk_switch_constraint(bone,rig,finger,side,c):
+ # Only accept the ARP IK override that our FK switch actually turns off.
+ if c.type!='COPY_ROTATION' or c.target!=rig or not rig.animation_data:return False
+ suffix='.'+side.lower()
+ base=rig.pose.bones.get(f'c_{finger}1_base'+suffix)
+ if not base or 'ik_fk_switch' not in base:return False
+ if bone.name not in [f'c_{finger}{n}'+suffix for n in (1,2,3)]:return False
+ if c.subtarget!=bone.name[:-2]+'_ik'+suffix:return False
+ path=base.path_from_id()+'["ik_fk_switch"]'
+ for curve in rig.animation_data.drivers:
+  if curve.data_path!=c.path_from_id('influence') or curve.mute or not curve.is_valid:continue
+  d=curve.driver
+  if d.type!='SCRIPTED' or len(d.variables)!=1:continue
+  var=d.variables[0];target=var.targets[0]
+  if (var.type=='SINGLE_PROP' and target.id==rig and target.data_path.replace('.[','[')==path
+      and d.expression.replace(' ','')=='1-'+var.name):return True
+ return False
 
 def writable(bone,rig,finger,side):
  if bone is None or retarget._driver_controls_rotation(rig,bone):return False
  for c in retarget._active_rotation_constraints(bone):
+  if _fk_switch_constraint(bone,rig,finger,side,c):continue
   # ARP adds bend_all in local X. With bend_all reset to zero, individual
   # rotation channels remain writable; do not mute/delete these constraints.
   if not(c.type=='COPY_ROTATION' and c.mix_mode in ('OFFSET','ADD') and
